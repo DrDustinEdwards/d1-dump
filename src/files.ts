@@ -1,10 +1,10 @@
-import { JSON_TYPE, putSmall } from "./r2.js";
-import { DAY_MS, stampHealth, isLockRefusal, type BackupHealth } from "./runs.js";
+import { JSON_TYPE, isLockRefusal, listPages, putSmall } from "./r2.js";
+import { DAY_MS, stampHealth, type BackupHealth } from "./runs.js";
 import type { R2FilesLike, R2ObjectLike } from "./types.js";
 
 export const FILES_PREFIX = "files/";
 export const FILES_COMPLETE = "_complete.json";
-export const FILES_PROGRESS = "_progress.json";
+const FILES_PROGRESS = "_progress.json";
 // The source etag of the version a backup copy holds, kept in the copy's customMetadata.
 // Compared with the source's etag as listed, so a multipart etag compares as well as any.
 export const SOURCE_ETAG = "d1-dump-source-etag";
@@ -100,18 +100,26 @@ async function* listFrom(
   prefix: string,
   startAfter: string | undefined,
 ): AsyncGenerator<R2ObjectLike> {
-  let cursor: string | undefined;
-  do {
-    const page = await bucket.list({
+  const list = (cursor: string | undefined) =>
+    bucket.list({
       prefix,
       cursor,
       startAfter: cursor ? undefined : startAfter,
       include: ["httpMetadata", "customMetadata"],
     });
-    yield* page.objects;
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
+  for await (const page of listPages(list)) yield* page.objects;
 }
+
+export function filesBase(name: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name))
+    throw new Error(
+      `d1-dump: a files backup name is letters, digits, '.', '_' and '-', not ${JSON.stringify(name)}`,
+    );
+  return `${FILES_PREFIX}${name}/`;
+}
+
+export const ownKeys = (base: string) =>
+  new Set([`${base}${FILES_PROGRESS}`, `${base}${FILES_COMPLETE}`]);
 
 async function readProgress(backup: R2FilesLike, key: string): Promise<Progress | null> {
   const obj = await backup.get(key);
@@ -139,17 +147,14 @@ export async function backupFiles(
   options: FilesOptions,
 ): Promise<FilesResult> {
   const { name } = options;
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name))
-    throw new Error(
-      `d1-dump: a files backup name is letters, digits, '.', '_' and '-', not ${JSON.stringify(name)}`,
-    );
+  const base = filesBase(name);
   const keepMs = (options.keepDeletedDays ?? DEFAULT_KEEP_DELETED_DAYS) * DAY_MS;
   const maxObjects = options.maxObjects ?? DEFAULT_MAX_OBJECTS;
   const deadline = Date.now() + (options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS);
   const now = options.now ?? new Date();
-  const base = `${FILES_PREFIX}${name}/`;
   const progressKey = `${base}${FILES_PROGRESS}`;
   const completeKey = `${base}${FILES_COMPLETE}`;
+  const own = ownKeys(base);
 
   const saved = await readProgress(backup, progressKey);
   const progress: Progress =
@@ -177,9 +182,9 @@ export async function backupFiles(
   let b = await copies.next();
   const nextCopy = async () => {
     do b = await copies.next();
-    while (!b.done && (b.value.key === progressKey || b.value.key === completeKey));
+    while (!b.done && own.has(b.value.key));
   };
-  if (!b.done && (b.value.key === progressKey || b.value.key === completeKey)) await nextCopy();
+  if (!b.done && own.has(b.value.key)) await nextCopy();
 
   const locking = async (work: () => Promise<unknown>): Promise<boolean> => {
     worked++;
@@ -340,14 +345,10 @@ export async function restoreFiles(
   options: RestoreFilesOptions,
 ): Promise<RestoreFilesResult> {
   const { name, prefix = "", apply = false, overwrite = false } = options;
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name))
-    throw new Error(
-      `d1-dump: a files backup name is letters, digits, '.', '_' and '-', not ${JSON.stringify(name)}`,
-    );
+  const base = filesBase(name);
+  const own = ownKeys(base);
   const maxObjects = options.maxObjects ?? DEFAULT_MAX_OBJECTS;
   const deadline = Date.now() + (options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS);
-  const base = `${FILES_PREFIX}${name}/`;
-  const own = new Set([`${base}${FILES_PROGRESS}`, `${base}${FILES_COMPLETE}`]);
   const counts: RestoreFilesCounts = { objects: 0, missing: 0, same: 0, differs: 0, written: 0 };
   const restore: string[] = [];
   const differ: string[] = [];

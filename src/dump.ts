@@ -1,6 +1,6 @@
 import { GZIP_TYPE, gzipText } from "./gzip.js";
 import { JSON_TYPE, putChecked, putJsonStreamed, putSmall } from "./r2.js";
-import { quoteIdent, readPlan, type FtsTable, type SchemaEntry } from "./schema.js";
+import { dumpableTables, quoteIdent, readPlan, type FtsTable, type SchemaEntry } from "./schema.js";
 import type { D1Like, R2Like } from "./types.js";
 
 export const DEFAULT_PREFIX = "backups/json/";
@@ -99,6 +99,16 @@ export function runIdFor(now: Date): string {
   return now.toISOString().replace(/[:.]/g, "-");
 }
 
+export function runStart(options: { prefix?: string; now?: Date }) {
+  const now = options.now ?? new Date();
+  const run_id = runIdFor(now);
+  return {
+    run_id,
+    prefix: `${options.prefix ?? DEFAULT_PREFIX}${run_id}/`,
+    exported_at: now.toISOString(),
+  };
+}
+
 async function* pages(
   db: D1Like,
   table: string,
@@ -131,18 +141,15 @@ export async function dumpDatabase(
   bucket: R2Like,
   options: DumpOptions = {},
 ): Promise<DumpResult> {
-  const prefix = options.prefix ?? DEFAULT_PREFIX;
-  const now = options.now ?? new Date();
-  const exportedAt = now.toISOString();
-  const runId = runIdFor(now);
-  const runPrefix = `${prefix}${runId}/`;
+  const { run_id: runId, prefix: runPrefix, exported_at: exportedAt } = runStart(options);
   const plan = await readPlan(db);
   const paged = options.paged ?? {};
   const exclude = options.exclude ?? [];
   const compress = options.compress ?? false;
 
   const internalFts = plan.fts.filter((f) => f.mode === "internal").map((f) => f.name);
-  const known = new Set([...plan.tables, ...internalFts]);
+  const dumpable = dumpableTables(plan);
+  const known = new Set(dumpable);
   for (const name of [...exclude, ...Object.keys(paged)]) {
     if (!known.has(name))
       throw new Error(`d1-dump: ${name} is named in the options but is not a dumpable table`);
@@ -151,7 +158,7 @@ export async function dumpDatabase(
     if (!Number.isInteger(p.pageRows) || p.pageRows < 1)
       throw new Error(`d1-dump: ${name} pageRows must be a whole number of at least 1`);
   }
-  const targets = [...plan.tables, ...internalFts].filter((t) => !exclude.includes(t));
+  const targets = dumpable.filter((t) => !exclude.includes(t));
   for (const name of Object.keys(sidecarsOf(options))) {
     if (targets.includes(name.slice(1, -".json".length)))
       throw new Error(`d1-dump: sidecar ${name} would overwrite a table`);
@@ -274,20 +281,24 @@ export async function writeCompleteMarker(bucket: R2Like, result: DumpResult): P
   return key;
 }
 
+export async function pointedRun(bucket: R2Like, key: string): Promise<string | null> {
+  const obj = await bucket.get(key);
+  if (!obj) return null;
+  try {
+    const id = (JSON.parse(await obj.text()) as Partial<LatestPointer>).run_id;
+    return typeof id === "string" && id ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 // Points the prefix's pointer at this run, unless it already names a newer one (two runs that
 // overlapped finishing out of order). Run ids sort as their times do.
 async function advancePointer(bucket: R2Like, result: DumpResult): Promise<void> {
   const base = result.prefix.slice(0, result.prefix.length - result.run_id.length - 1);
   const key = latestPointerKey(base);
-  const current = await bucket.get(key);
-  if (current) {
-    // An unreadable pointer is overwritten, as pointedDump treats it as absent.
-    let named: unknown;
-    try {
-      named = (JSON.parse(await current.text()) as Partial<LatestPointer>).run_id;
-    } catch {}
-    if (typeof named === "string" && named > result.run_id) return;
-  }
+  const named = await pointedRun(bucket, key);
+  if (named && named > result.run_id) return;
   const pointer: LatestPointer = { run_id: result.run_id, exported_at: result.exported_at };
   await putSmall(bucket, key, JSON.stringify(pointer), JSON_TYPE);
 }

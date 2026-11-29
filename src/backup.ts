@@ -1,13 +1,12 @@
 import {
-  DEFAULT_PREFIX,
   dumpDatabase,
-  runIdFor,
+  runStart,
   writeCompleteMarker,
   type DumpOptions,
   type DumpResult,
 } from "./dump.js";
 import { pruneDumps, type PruneResult, type RetentionPolicy } from "./runs.js";
-import { quoteIdent, readPlan, type SchemaEntry } from "./schema.js";
+import { countSql, dumpableTables, readPlan, type SchemaEntry } from "./schema.js";
 import type { D1Like, R2Like } from "./types.js";
 
 export interface BackupOptions extends Omit<DumpOptions, "markComplete"> {
@@ -131,8 +130,10 @@ async function countProblems(db: D1Like, dump: DumpResult, counted: string[]): P
   if (counted.length === 0) return [];
   const dumped = new Map(dump.tables.map((t) => [t.name, t.rows]));
   const present = counted.filter((name) => dumped.has(name));
-  const count = (name: string) => db.prepare(`SELECT COUNT(*) AS n FROM ${quoteIdent(name)}`);
-  const live = present.length > 0 ? await db.batch<{ n: number }>(present.map(count)) : [];
+  const live =
+    present.length > 0
+      ? await db.batch<{ n: number }>(present.map((name) => db.prepare(countSql(name))))
+      : [];
   const problems = present.flatMap((name, i) => {
     const n = live[i]?.results[0]?.n;
     return n === dumped.get(name) ? [] : [`${name} dumped ${dumped.get(name)} rows but has ${n}`];
@@ -168,10 +169,7 @@ export async function runCheckedBackup(
     ]),
   ];
   if (credentials) {
-    const dumped = [
-      ...plan.tables,
-      ...plan.fts.filter((f) => f.mode === "internal").map((f) => f.name),
-    ]
+    const dumped = dumpableTables(plan)
       .filter((name) => !exclude.includes(name))
       .map((name) => ({ name }));
     const refused = credentialProblems(
@@ -180,14 +178,9 @@ export async function runCheckedBackup(
       credentials === true ? {} : credentials,
     );
     if (refused.length > 0) {
-      const now = dumpOptions.now ?? new Date();
-      const prefix = dumpOptions.prefix ?? DEFAULT_PREFIX;
-      const run_id = runIdFor(now);
       throw new BackupIncomplete(
         {
-          run_id,
-          prefix: `${prefix}${run_id}/`,
-          exported_at: now.toISOString(),
+          ...runStart(dumpOptions),
           keys: [],
           tables: [],
           fts: plan.fts,

@@ -5,7 +5,7 @@ import {
   type SchemaSidecar,
 } from "./dump.js";
 import { readDumpJson } from "./gzip.js";
-import { quoteIdent, type SchemaEntry } from "./schema.js";
+import { countRows, quoteIdent, type SchemaEntry } from "./schema.js";
 import type { D1Like, D1Statement, R2Like } from "./types.js";
 
 // D1 binds at most 100 parameters to one statement.
@@ -40,7 +40,30 @@ function boundSize(v: unknown): number {
   return typeof v === "string" || Array.isArray(v) ? v.length : 8;
 }
 
-const missing = (k: string) => `d1-dump: ${k} is missing from the dump`;
+export const missing = (k: string) => `d1-dump: ${k} is missing from the dump`;
+
+/** A run's marker and the schema it was dumped with, the schema checked against the marker's checksum. */
+export async function readRun(
+  bucket: R2Like,
+  prefix: string,
+): Promise<{ marker: CompleteMarker; schema: SchemaEntry[] }> {
+  const marker = await readDumpJson<CompleteMarker>(
+    bucket,
+    `${prefix}${COMPLETE_MARKER}`,
+    missing,
+  ).catch((err: Error) => {
+    throw new Error(
+      `d1-dump: ${prefix} has no readable ${COMPLETE_MARKER}, so it is not a complete dump (${err.message})`,
+    );
+  });
+  const { schema } = await readDumpJson<SchemaSidecar>(
+    bucket,
+    `${prefix}${SCHEMA_SIDECAR}`,
+    missing,
+    marker.checksums,
+  );
+  return { marker, schema };
+}
 
 // The columns the dump holds for a restored table, from the CREATE statement in _schema.json
 // that was just run, and the ones an INSERT may name (a generated column is dumped by
@@ -111,25 +134,11 @@ export async function restoreDump(
   options: RestoreOptions = {},
 ): Promise<RestoreResult> {
   const prefix = runPrefix.endsWith("/") ? runPrefix : `${runPrefix}/`;
-  const marker = await readDumpJson<CompleteMarker>(
-    bucket,
-    `${prefix}${COMPLETE_MARKER}`,
-    missing,
-  ).catch((err: Error) => {
-    throw new Error(
-      `d1-dump: ${prefix} has no readable ${COMPLETE_MARKER}, so it is not a complete dump (${err.message})`,
-    );
-  });
+  const { marker, schema } = await readRun(bucket, prefix);
   if (!marker.checksums && !options.allowUnchecked)
     throw new Error(
       `d1-dump: ${prefix}${COMPLETE_MARKER} has no checksums, so its objects cannot be verified; pass allowUnchecked for a run written before 0.16.0`,
     );
-  const { schema } = await readDumpJson<SchemaSidecar>(
-    bucket,
-    `${prefix}${SCHEMA_SIDECAR}`,
-    missing,
-    marker.checksums,
-  );
   const batchRows = options.batchRows ?? DEFAULT_BATCH_ROWS;
   const batchBytes = options.batchBytes ?? DEFAULT_BATCH_BYTES;
 
@@ -183,13 +192,9 @@ export async function restoreDump(
       }
       await flush();
     }
-    const { results } = await db
-      .prepare(`SELECT COUNT(*) AS n FROM ${quoteIdent(table.name)}`)
-      .all<{ n: number }>();
-    if (results[0]?.n !== table.rows)
-      throw new Error(
-        `d1-dump: ${table.name} restored ${results[0]?.n} rows, the dump holds ${table.rows}`,
-      );
+    const n = await countRows(db, table.name);
+    if (n !== table.rows)
+      throw new Error(`d1-dump: ${table.name} restored ${n} rows, the dump holds ${table.rows}`);
     restored.push({ name: table.name, rows: table.rows });
   }
 

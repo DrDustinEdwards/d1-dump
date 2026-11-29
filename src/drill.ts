@@ -1,14 +1,14 @@
-import {
-  COMPLETE_MARKER,
-  SCHEMA_SIDECAR,
-  type CompleteMarker,
-  type SchemaSidecar,
-} from "./dump.js";
-import { verifyChecksum } from "./checksum.js";
+import { COMPLETE_MARKER, SCHEMA_SIDECAR, type CompleteMarker } from "./dump.js";
 import { readDumpJson } from "./gzip.js";
-import { restoreDump, type RestoreOptions, type RestoreResult } from "./restore.js";
+import {
+  missing,
+  readRun,
+  restoreDump,
+  type RestoreOptions,
+  type RestoreResult,
+} from "./restore.js";
 import { DEFAULT_STALE_HOURS, latestDump } from "./runs.js";
-import { quoteIdent } from "./schema.js";
+import { countRows, quoteIdent } from "./schema.js";
 import type { D1Like, D1Statement, R2Like } from "./types.js";
 
 // D1 refuses one SQL statement over 100,000 bytes (developers.cloudflare.com/d1/platform/limits).
@@ -44,7 +44,6 @@ export function guardStatements(db: D1Like): { db: D1Like; stats: StatementStats
     maxBoundValue: 0,
     maxBatchBound: 0,
   };
-  // Each wrapper maps back to the statement it stands for, and to the size it bound.
   const real = new WeakMap<D1Statement, { inner: D1Statement; bound: number }>();
   const wrap = (inner: D1Statement, bound: number): D1Statement => {
     const stmt: D1Statement = {
@@ -127,14 +126,15 @@ export function scratchName(now: Date, pid: number): string {
   return `${SCRATCH_PREFIX}${now.toISOString().slice(0, 10)}-${pid}`;
 }
 
-const missing = (k: string) => `${k} is missing`;
-
-async function count(db: D1Like, table: string): Promise<number> {
-  const { results } = await db
-    .prepare(`SELECT COUNT(*) AS n FROM ${quoteIdent(table)}`)
-    .all<{ n: number }>();
-  return results[0]?.n ?? Number.NaN;
+// The one check before a scratch database is created.
+export function assertScratchName(name: string): void {
+  if (!name.startsWith(SCRATCH_PREFIX))
+    throw new Error(
+      `d1-dump: refusing to create ${JSON.stringify(name)}: a scratch database starts with ${SCRATCH_PREFIX}`,
+    );
 }
+
+const count = async (db: D1Like, table: string) => (await countRows(db, table)) ?? Number.NaN;
 
 // A word of four or more letters from the first text a table holds, to search for.
 function wordIn(rows: Array<Record<string, unknown>>, column: string): string | null {
@@ -188,13 +188,7 @@ export async function runRestoreDrill(bucket: R2Like, options: DrillOptions): Pr
   } else {
     run = prefix;
     try {
-      marker = await readDumpJson<CompleteMarker>(bucket, `${prefix}${COMPLETE_MARKER}`, missing);
-      await readDumpJson<SchemaSidecar>(
-        bucket,
-        `${prefix}${SCHEMA_SIDECAR}`,
-        missing,
-        marker.checksums,
-      );
+      ({ marker } = await readRun(bucket, prefix));
       const maxAge = options.maxAgeHours === undefined ? DEFAULT_STALE_HOURS : options.maxAgeHours;
       const ageHours = (now.getTime() - Date.parse(marker.exported_at)) / 3_600_000;
       if (maxAge !== null && !(ageHours <= maxAge)) {
@@ -277,9 +271,7 @@ async function verifyChecksums(
   const wrong: string[] = bare.map((k) => `${k} has no checksum in the marker`);
   for (const key of listed.filter((k) => !read.has(k) && !bare.includes(k))) {
     try {
-      const obj = await bucket.get(key);
-      if (!obj?.arrayBuffer) throw new Error(`d1-dump: ${key} cannot be read as bytes`);
-      await verifyChecksum(key, new Uint8Array(await obj.arrayBuffer()), marker.checksums[key]);
+      await readDumpJson(bucket, key, missing, marker.checksums);
     } catch (err) {
       wrong.push((err as Error).message);
     }

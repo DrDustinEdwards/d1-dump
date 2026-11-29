@@ -1,4 +1,4 @@
-import { SCRATCH_PREFIX, type Scratch } from "./drill.js";
+import { assertScratchName, type Scratch } from "./drill.js";
 import type { D1Like, D1Statement, R2Like } from "./types.js";
 
 // A scratch D1 database reached over Cloudflare's REST API, for a drill run from Node
@@ -77,11 +77,7 @@ export function cloudflareScratch(
   };
 
   return async (name) => {
-    // The one place a database is created or deleted, so nothing else can be touched.
-    if (!name.startsWith(SCRATCH_PREFIX))
-      throw new Error(
-        `d1-dump: refusing to create ${JSON.stringify(name)}: a scratch database starts with ${SCRATCH_PREFIX}`,
-      );
+    assertScratchName(name);
     const created = await call<{ uuid: string }>("POST", "/d1/database", { name });
     const id = created.uuid;
     const send = async (queries: Query[]) => {
