@@ -2,10 +2,10 @@ import {
   COMPLETE_MARKER,
   DEFAULT_PREFIX,
   latestPointerKey,
+  pointedRun,
   type CompleteMarker,
-  type LatestPointer,
 } from "./dump.js";
-import { deleteInChunks, listAllKeys } from "./r2.js";
+import { deleteInChunks, isLockRefusal, listAllKeys, listPages } from "./r2.js";
 import type { R2Like } from "./types.js";
 
 // A daily dump plus a 2 hour grace, as Capsid's /health uses.
@@ -16,8 +16,10 @@ export const DEFAULT_MIN_KEPT = 14;
 // What runIdFor writes. A folder under the prefix with any other name is not a run, so a prune never selects it.
 const RUN_ID = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z$/;
 
-// Run id -> its keys, newest run first. A run id is the ISO time with ':' and '.'
-// replaced, so it sorts as the time does.
+// Run ids sort as their times do, so this is newest first.
+const newestFirst = (a: string, b: string) => (a < b ? 1 : a > b ? -1 : 0);
+
+// Run id -> its keys, newest run first.
 async function runsOf(
   bucket: R2Like,
   prefix: string,
@@ -29,7 +31,7 @@ async function runsOf(
     byRun.set(id, [...(byRun.get(id) ?? []), key]);
   }
   return [...byRun.entries()]
-    .sort(([a], [b]) => (a < b ? 1 : a > b ? -1 : 0))
+    .sort(([a], [b]) => newestFirst(a, b))
     .map(([id, keys]) => ({
       id,
       keys,
@@ -48,57 +50,38 @@ export interface LatestDump {
 // site with many tables, once per /health read. Null when the bucket does not group (a REST or directory bucket).
 async function runIdsOf(bucket: R2Like, prefix: string): Promise<string[] | null> {
   const ids: string[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await bucket.list({ prefix, cursor, delimiter: "/" });
+  for await (const page of listPages((cursor) => bucket.list({ prefix, cursor, delimiter: "/" }))) {
     if (!page.delimitedPrefixes) return null;
     for (const p of page.delimitedPrefixes) {
       const id = p.slice(prefix.length).replace(/\/$/, "");
       if (id) ids.push(id);
     }
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
-  return ids.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+  }
+  return ids.sort(newestFirst);
 }
 
-// The run the pointer names, when it names one whose marker is still there. Null sends the
-// caller to the listing: a bucket whose runs predate the pointer, a pointer pruned or written by
-// hand, or one that is not JSON.
-async function pointedDump(bucket: R2Like, prefix: string): Promise<LatestDump | null> {
-  const obj = await bucket.get(latestPointerKey(prefix));
-  if (!obj) return null;
-  let id: unknown;
-  try {
-    id = (JSON.parse(await obj.text()) as Partial<LatestPointer>).run_id;
-  } catch {
-    return null;
-  }
-  if (typeof id !== "string" || !id || id.includes("/")) return null;
+async function completeRun(bucket: R2Like, prefix: string, id: string): Promise<LatestDump | null> {
   const marker = await bucket.get(`${prefix}${id}/${COMPLETE_MARKER}`);
   if (!marker) return null;
-  return {
-    run_id: id,
-    prefix: `${prefix}${id}/`,
-    exported_at: (JSON.parse(await marker.text()) as CompleteMarker).exported_at,
-  };
+  const { exported_at } = JSON.parse(await marker.text()) as CompleteMarker;
+  return { run_id: id, prefix: `${prefix}${id}/`, exported_at };
 }
 
-// The newest complete dump, or null when there is none. Read from the pointer each marker
-// write leaves (two gets, no list); the bucket is listed only when the pointer is missing or
-// names a run that is no longer complete.
+// The newest complete dump, or null when there is none. Read from the pointer each marker write leaves (two
+// gets, no list); the bucket is listed only when the pointer is missing, unreadable or names a run that is no
+// longer complete.
 export async function latestDump(
   bucket: R2Like,
   options: { prefix?: string } = {},
 ): Promise<LatestDump | null> {
   const prefix = options.prefix ?? DEFAULT_PREFIX;
-  const pointed = await pointedDump(bucket, prefix);
-  if (pointed) return pointed;
+  const pointed = await pointedRun(bucket, latestPointerKey(prefix));
+  const found = pointed && !pointed.includes("/") && (await completeRun(bucket, prefix, pointed));
+  if (found) return found;
   const ids = (await runIdsOf(bucket, prefix)) ?? (await runsOf(bucket, prefix)).map((r) => r.id);
   for (const id of ids) {
-    const obj = await bucket.get(`${prefix}${id}/${COMPLETE_MARKER}`);
-    if (!obj) continue;
-    const marker = JSON.parse(await obj.text()) as CompleteMarker;
-    return { run_id: id, prefix: `${prefix}${id}/`, exported_at: marker.exported_at };
+    const run = await completeRun(bucket, prefix, id);
+    if (run) return run;
   }
   return null;
 }
@@ -184,17 +167,6 @@ export interface PruneResult {
   locked: number;
 }
 
-// R2 refuses a delete of an object a bucket lock rule still holds with error 10069,
-// ObjectLockedByBucketPolicy (developers.cloudflare.com/r2/api/error-codes/). The Workers
-// binding throws an R2Error carrying it as `code` and at the end of its message.
-const R2_OBJECT_LOCKED = 10069;
-export function isLockRefusal(err: unknown): boolean {
-  if (typeof err !== "object" || err === null) return false;
-  if ((err as { code?: unknown }).code === R2_OBJECT_LOCKED) return true;
-  const message = (err as { message?: unknown }).message;
-  return typeof message === "string" && /\(10069\)|ObjectLockedByBucketPolicy/.test(message);
-}
-
 // Graduated retention, the default (capsid/rulings/shared-homes-2026-10-06.md): the
 // newest complete run of each of the last `daily` UTC days, of each of the last
 // `weekly` ISO weeks (Monday to Sunday) and of each of the last `monthly` calendar
@@ -264,7 +236,7 @@ export interface SelectOptions {
 // Returns the ids to delete, newest first; the input order does not matter.
 export function selectStaleRuns(runs: RunRef[], options: SelectOptions = {}): string[] {
   const now = options.now ?? new Date();
-  const sorted = [...runs].sort((x, y) => (x.id < y.id ? 1 : x.id > y.id ? -1 : 0));
+  const sorted = [...runs].sort((x, y) => newestFirst(x.id, y.id));
   const complete = sorted.filter((r) => r.complete);
   if (complete.length === 0) return [];
 

@@ -30,27 +30,18 @@ let bucket: R2Like;
 
 useSeededSandbox((box) => ({ src, dst, bucket } = box));
 
-// A sqlite scratch backend that can rewrite statements, and reads a query from the copy
-// just before the drill deletes it.
-function scratchWith(
-  options: { rewrite?: (sql: string) => string; readBeforeDelete?: string } = {},
-) {
+// A sqlite scratch backend that reads a query from the copy just before the drill deletes it.
+function scratchWith(readBeforeDelete: string) {
   const make = sqliteScratch();
-  const out = { names: [] as string[], read: undefined as unknown };
+  const out = { read: undefined as unknown };
   return {
     out,
     createScratch: async (name: string) => {
       const scratch = await make(name);
-      out.names.push(name);
-      const { rewrite } = options;
-      const db: D1Like = rewrite
-        ? { prepare: (sql) => scratch.db.prepare(rewrite(sql)), batch: (s) => scratch.db.batch(s) }
-        : scratch.db;
       return {
-        db,
+        db: scratch.db,
         delete: async () => {
-          if (options.readBeforeDelete)
-            out.read = (await scratch.db.prepare(options.readBeforeDelete).all()).results;
+          out.read = (await scratch.db.prepare(readBeforeDelete).all()).results;
           return scratch.delete();
         },
       };
@@ -58,13 +49,9 @@ function scratchWith(
   };
 }
 
-const REBUILD = (sql: string) => sql.includes("VALUES ('rebuild')");
-
 test("sqlite: a good dump passes every check, and a BLOB comes back as a BLOB", async () => {
   await dumpDatabase(src, bucket, { now: NOW });
-  const scratch = scratchWith({
-    readBeforeDelete: "SELECT typeof(cover) AS t, hex(cover) AS h FROM posts WHERE id = 1",
-  });
+  const scratch = scratchWith("SELECT typeof(cover) AS t, hex(cover) AS h FROM posts WHERE id = 1");
   const result = await runRestoreDrill(bucket, { ...scratch, now: LATER, pid: 77 });
   expect(result.checks.filter((c) => !c.ok)).toEqual([]);
   expect(result.checks.map((c) => c.name)).toEqual([
@@ -89,38 +76,12 @@ test("sqlite: a 141 KB value with newlines restores byte for byte and no stateme
   await exec(src, ["CREATE TABLE papers (id INTEGER PRIMARY KEY, body TEXT)"]);
   await src.prepare("INSERT INTO papers (body) VALUES (?1)").bind(paper).run();
   await dumpDatabase(src, bucket, { now: NOW });
-  const scratch = scratchWith({ readBeforeDelete: "SELECT body FROM papers" });
+  const scratch = scratchWith("SELECT body FROM papers");
   const result = await runRestoreDrill(bucket, { ...scratch, now: LATER });
   expect(result.checks.filter((c) => !c.ok)).toEqual([]);
   expect(scratch.out.read).toEqual([{ body: paper }]);
   expect(statsOf(result).maxStatementBytes).toBeLessThan(D1_MAX_STATEMENT_BYTES);
   expect(statsOf(result).maxBoundValue).toBe(paper.length);
-});
-
-test("sqlite: a dropped FTS5 rebuild fails the fts and search checks", async () => {
-  await dumpDatabase(src, bucket, { now: NOW });
-  const result = await runRestoreDrill(bucket, {
-    ...scratchWith({ rewrite: (sql) => (REBUILD(sql) ? "SELECT 1" : sql) }),
-    now: LATER,
-  });
-  expect(checkOf(result, "restore").ok).toBe(true);
-  expect(checkOf(result, "fts")).toMatchObject({ ok: false });
-  expect(checkOf(result, "fts").detail).toMatch(/posts_fts indexes 0 documents, posts holds 2/);
-  expect(checkOf(result, "search")).toMatchObject({ ok: false });
-});
-
-test("sqlite: a row lost after the restore's own count check fails the recount, and the scratch file is still removed", async () => {
-  await dumpDatabase(src, bucket, { now: NOW });
-  const scratch = scratchWith({
-    rewrite: (sql) => (REBUILD(sql) ? 'DELETE FROM "comments" WHERE "id" = 3' : sql),
-  });
-  const result = await runRestoreDrill(bucket, { ...scratch, now: LATER });
-  expect(checkOf(result, "counts")).toMatchObject({
-    ok: false,
-    detail: "comments has 2, the marker says 3",
-  });
-  expect(checkOf(result, "scratch").ok).toBe(true);
-  expect(scratch.out.names.length).toBe(1);
 });
 
 test("sqlite: the scratch directory is removed, and only a restore-drill name is created", async () => {

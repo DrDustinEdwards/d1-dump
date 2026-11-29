@@ -4,6 +4,7 @@ import { runRestoreDrill } from "./drill.js";
 import {
   directoryBucket,
   drillFilesFromBucket,
+  drillLines,
   drillFromBucket,
   pickBackend,
   sqliteScratch,
@@ -80,10 +81,7 @@ async function main(args: string[]): Promise<number> {
     prefix: arg(args, "--prefix"),
     maxAgeHours: maxAge(args),
   });
-  console.log(
-    `restore drill ${result.ok ? "PASSED" : "FAILED"}: ${result.run ?? "no dump"} into ${result.scratch} (${backend})`,
-  );
-  for (const c of result.checks) console.log(`  ${c.ok ? "ok  " : "FAIL"} ${c.name}: ${c.detail}`);
+  for (const line of drillLines(result, backend)) console.log(line);
   return result.ok ? 0 : 1;
 }
 

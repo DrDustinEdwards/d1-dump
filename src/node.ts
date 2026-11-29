@@ -9,8 +9,8 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { cloudflareBucket, cloudflareScratch, type RestBucket } from "./cloudflare.js";
 import { COMPLETE_MARKER, DEFAULT_PREFIX, type CompleteMarker } from "./dump.js";
-import { SCRATCH_PREFIX, runRestoreDrill, type Scratch } from "./drill.js";
-import { FILES_COMPLETE, FILES_PREFIX, FILES_PROGRESS, restoreFiles } from "./files.js";
+import { assertScratchName, runRestoreDrill, type DrillResult, type Scratch } from "./drill.js";
+import { FILES_COMPLETE, FILES_PREFIX, filesBase, ownKeys, restoreFiles } from "./files.js";
 import { listAllKeys } from "./r2.js";
 import { latestDump } from "./runs.js";
 import type { D1Like, D1Statement, R2FilesLike, R2Like, R2ObjectLike } from "./types.js";
@@ -26,15 +26,26 @@ export function pathInside(root: string, key: string): string {
   return path;
 }
 
+// The value, or `fallback` when the file or directory is not there.
+async function unlessMissing<T, F>(read: Promise<T>, fallback: F): Promise<T | F> {
+  return read.catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return fallback;
+    throw err;
+  });
+}
+
+async function saveUnder(root: string, key: string, body: Readable): Promise<void> {
+  const path = pathInside(root, key);
+  await mkdir(dirname(path), { recursive: true });
+  await pipeline(body, createWriteStream(path));
+}
+
+const fromWeb = (body: unknown) => Readable.fromWeb(body as NodeReadableStream<Uint8Array>);
+
 // Every file under dir as a "/"-joined key relative to root; a missing directory yields none.
 async function walkKeys(root: string, dir: string): Promise<string[]> {
   const out: string[] = [];
-  const entries = await readdir(dir, { withFileTypes: true }).catch(
-    (err: NodeJS.ErrnoException) => {
-      if (err.code === "ENOENT") return [];
-      throw err;
-    },
-  );
+  const entries = await unlessMissing(readdir(dir, { withFileTypes: true }), []);
   for (const entry of entries) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) out.push(...(await walkKeys(root, path)));
@@ -52,11 +63,7 @@ export function directoryBucket(root: string): R2Like {
   };
   return {
     get: async (key) => {
-      const path = pathInside(root, key);
-      const bytes = await readFile(path).catch((err: NodeJS.ErrnoException) => {
-        if (err.code === "ENOENT") return null;
-        throw err;
-      });
+      const bytes = await unlessMissing(readFile(pathInside(root, key)), null);
       if (bytes === null) return null;
       const copy = bytes.buffer.slice(
         bytes.byteOffset,
@@ -106,10 +113,7 @@ export function pickBackend(
 // then checks it is gone.
 export function sqliteScratch(): (name: string) => Promise<Scratch> {
   return async (name) => {
-    if (!name.startsWith(SCRATCH_PREFIX))
-      throw new Error(
-        `d1-dump: refusing to create ${JSON.stringify(name)}: a scratch database starts with ${SCRATCH_PREFIX}`,
-      );
+    assertScratchName(name);
     const dir = mkdtempSync(join(tmpdir(), `${name}-`));
     const file = join(dir, `${name}.sqlite`);
     const sqlite = new DatabaseSync(file);
@@ -181,15 +185,17 @@ async function downloadLatestRun(
       throw new Error(`d1-dump: ${markerKey} lists ${key}, outside its run`);
     const body = await bucket.stream(key);
     if (!body) continue;
-    const path = pathInside(root, key);
-    await mkdir(dirname(path), { recursive: true });
-    await pipeline(
-      Readable.fromWeb(body as NodeReadableStream<Uint8Array>),
-      createWriteStream(path),
-    );
+    await saveUnder(root, key, fromWeb(body));
     objects++;
   }
   return { prefix: latest.prefix, objects };
+}
+
+export function drillLines(result: DrillResult, backend: string): string[] {
+  return [
+    `restore drill ${result.ok ? "PASSED" : "FAILED"}: ${result.run ?? "no dump"} into ${result.scratch} (${backend})`,
+    ...result.checks.map((c) => `  ${c.ok ? "ok  " : "FAIL"} ${c.name}: ${c.detail}`),
+  ];
 }
 
 export interface BucketDrillOptions {
@@ -213,13 +219,13 @@ export async function drillFromBucket(
   options: BucketDrillOptions,
 ): Promise<{ code: 0 | 1 | 3; lines: string[] }> {
   const { accountId, apiToken } = options;
-  const backend = options.backend ?? "sqlite";
   const cannot = (why: string) => ({
     code: 3 as const,
     lines: [`restore drill could not run: ${why}`],
   });
-  if (backend !== "sqlite" && backend !== "d1")
-    return cannot(`--backend is sqlite or d1, not ${JSON.stringify(backend)}`);
+  const picked = pickBackend(options.backend, true);
+  if ("error" in picked) return cannot(picked.error);
+  const { backend } = picked;
   if (!accountId || !apiToken)
     return cannot(
       "--bucket needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in the environment",
@@ -236,12 +242,13 @@ export async function drillFromBucket(
       prefix: downloaded?.prefix,
       maxAgeHours: options.maxAgeHours,
     });
+    const [verdict, ...checks] = drillLines(result, backend);
     return {
       code: result.ok ? 0 : 1,
       lines: [
-        `restore drill ${result.ok ? "PASSED" : "FAILED"}: ${result.run ?? "no dump"} into ${result.scratch} (${backend})`,
+        verdict,
         `downloaded ${downloaded ? `${downloaded.objects} objects of ${downloaded.prefix}` : "nothing: no complete run"} from ${options.bucket}`,
-        ...result.checks.map((c) => `  ${c.ok ? "ok  " : "FAIL"} ${c.name}: ${c.detail}`),
+        ...checks,
       ],
     };
   } catch (err) {
@@ -262,7 +269,6 @@ export interface FilesDrillOptions {
   fetchImpl?: typeof fetch;
 }
 
-// Hashes a file: its SHA-256 and MD5 in hex and its length.
 async function digest(path: string): Promise<{ sha256: string; md5: string; bytes: number }> {
   const sha = createHash("sha256");
   const md5 = createHash("md5");
@@ -302,15 +308,14 @@ function directoryFiles(root: string): R2FilesLike {
         text: () => readFile(path, "utf8"),
       };
     },
-    put: async (key, value) => {
-      const path = pathInside(root, key);
-      await mkdir(dirname(path), { recursive: true });
-      const body =
+    put: (key, value) =>
+      saveUnder(
+        root,
+        key,
         value instanceof Uint8Array || typeof value === "string"
           ? Readable.from([value])
-          : Readable.fromWeb(value as NodeReadableStream<Uint8Array>);
-      await pipeline(body, createWriteStream(path));
-    },
+          : fromWeb(value),
+      ),
     delete: async () => {
       throw new Error("d1-dump: the drill deletes nothing");
     },
@@ -328,18 +333,16 @@ export async function drillFilesFromBucket(
 ): Promise<{ code: 0 | 1 | 3; lines: string[] }> {
   const { accountId, apiToken } = options;
   const sample = options.sample ?? 5;
+  const cannot = (why: string) => ({
+    code: 3 as const,
+    lines: [`files drill could not run: ${why}`],
+  });
   if (!accountId || !apiToken)
-    return {
-      code: 3,
-      lines: [
-        "files drill could not run: --bucket needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in the environment",
-      ],
-    };
+    return cannot(
+      "--bucket needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in the environment",
+    );
   if (!Number.isInteger(sample) || sample < 1)
-    return {
-      code: 3,
-      lines: [`files drill could not run: --sample is a whole number from 1, not ${sample}`],
-    };
+    return cannot(`--sample is a whole number from 1, not ${sample}`);
   const scratch = mkdtempSync(join(tmpdir(), "d1-dump-files-"));
   const lines: string[] = [];
   let failed = false;
@@ -358,15 +361,9 @@ export async function drillFilesFromBucket(
         ],
       };
     for (const name of names) {
-      const base = `${FILES_PREFIX}${name}/`;
-      const copies = all
-        .filter(
-          (k) =>
-            k.startsWith(base) &&
-            k !== `${base}${FILES_PROGRESS}` &&
-            k !== `${base}${FILES_COMPLETE}`,
-        )
-        .sort();
+      const base = filesBase(name);
+      const own = ownKeys(base);
+      const copies = all.filter((k) => k.startsWith(base) && !own.has(k)).sort();
       if (!copies.length) {
         // A source bucket that is truly empty leaves only the markers. A complete pass that counted
         // no objects is a backup of nothing, which restores trivially; anything else is a missing backup.
@@ -401,12 +398,7 @@ export async function drillFilesFromBucket(
       for (const key of picked) {
         const res = await bucket.response(key);
         if (!res?.body) throw new Error(`${key} was listed and then could not be read`);
-        const path = pathInside(from, key);
-        await mkdir(dirname(path), { recursive: true });
-        await pipeline(
-          Readable.fromWeb(res.body as NodeReadableStream<Uint8Array>),
-          createWriteStream(path),
-        );
+        await saveUnder(from, key, fromWeb(res.body));
         held.set(key, {
           etag: res.headers.get("etag")?.replace(/^W\//, "").replace(/"/g, "") ?? null,
         });
@@ -449,10 +441,7 @@ export async function drillFilesFromBucket(
       ],
     };
   } catch (err) {
-    return {
-      code: 3,
-      lines: [`files drill could not run: ${err instanceof Error ? err.message : String(err)}`],
-    };
+    return cannot(err instanceof Error ? err.message : String(err));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

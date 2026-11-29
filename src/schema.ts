@@ -40,6 +40,16 @@ export function quoteIdent(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+export const countSql = (table: string) => `SELECT COUNT(*) AS n FROM ${quoteIdent(table)}`;
+
+export async function countRows(db: D1Like, table: string): Promise<number | undefined> {
+  return (await db.prepare(countSql(table)).all<{ n: number }>()).results[0]?.n;
+}
+
+export function dumpableTables(plan: Plan): string[] {
+  return [...plan.tables, ...plan.fts.filter((f) => f.mode === "internal").map((f) => f.name)];
+}
+
 // SQLite's own tables and Cloudflare's (_cf_KV, _cf_METADATA): neither is the site's
 // data, and D1 refuses reads of the second.
 function isInternal(name: string): boolean {

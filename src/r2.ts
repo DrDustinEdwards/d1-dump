@@ -9,21 +9,24 @@ const R2_DELETE_MAX = 1000;
 
 export const JSON_TYPE = { httpMetadata: { contentType: "application/json" } };
 
-// R2 refuses a write to an object written again too fast with error 10058, "Reduce your concurrent request rate
-// for the same object" (developers.cloudflare.com/r2/api/error-codes/), about one write a second per key. Two
-// overlapping runs write the same pointer and progress objects, so a refused write is tried again after a pause.
-const R2_RATE_LIMITED = 10058;
+// An R2 error (developers.cloudflare.com/r2/api/error-codes/): the Workers binding throws an R2Error carrying
+// the code as `code` and at the end of its message, with the error's name or text before it.
+function isR2Error(err: unknown, code: number, text: string): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  if ((err as { code?: unknown }).code === code) return true;
+  const message = (err as { message?: unknown }).message;
+  return typeof message === "string" && (message.includes(`(${code})`) || message.includes(text));
+}
+
+// 10069: a delete or overwrite of an object a bucket lock rule still holds.
+export const isLockRefusal = (err: unknown) => isR2Error(err, 10069, "ObjectLockedByBucketPolicy");
+
+// 10058: an object written again too fast, about one write a second per key. Two overlapping runs write the
+// same pointer and progress objects, so a refused write is tried again after a pause.
+const isRateRefusal = (err: unknown) =>
+  isR2Error(err, 10058, "Reduce your concurrent request rate");
 const RATE_RETRIES = 4;
 const RATE_PAUSE_MS = 500;
-
-function isRateRefusal(err: unknown): boolean {
-  if (typeof err !== "object" || err === null) return false;
-  if ((err as { code?: unknown }).code === R2_RATE_LIMITED) return true;
-  const message = (err as { message?: unknown }).message;
-  return (
-    typeof message === "string" && /\(10058\)|Reduce your concurrent request rate/.test(message)
-  );
-}
 
 /** Writes a small object, again after a pause (doubling each time) while R2 refuses it for its write rate. */
 export async function putSmall<O>(
@@ -95,7 +98,6 @@ export async function putJsonStreamed(
       if (filled === MULTIPART_PART_BYTES) await flush();
     }
   };
-  // Text goes to the parts as UTF-8, or through a gzip stream whose output is read as it appears.
   const gz = gzip ? new CompressionStream("gzip") : null;
   const gzWriter = gz?.writable.getWriter();
   const pump = gz
@@ -143,14 +145,21 @@ export async function putJsonStreamed(
   }
 }
 
-export async function listAllKeys(bucket: R2Like, prefix: string): Promise<string[]> {
-  const keys: string[] = [];
+export async function* listPages<P extends { truncated: boolean; cursor?: string }>(
+  list: (cursor: string | undefined) => Promise<P>,
+): AsyncGenerator<P> {
   let cursor: string | undefined;
   do {
-    const page = await bucket.list({ prefix, cursor });
-    for (const obj of page.objects) keys.push(obj.key);
+    const page = await list(cursor);
+    yield page;
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
+}
+
+export async function listAllKeys(bucket: R2Like, prefix: string): Promise<string[]> {
+  const keys: string[] = [];
+  for await (const page of listPages((cursor) => bucket.list({ prefix, cursor })))
+    for (const obj of page.objects) keys.push(obj.key);
   return keys;
 }
 

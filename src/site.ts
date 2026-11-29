@@ -3,10 +3,8 @@ import { backupFiles, filesHealth, type FilesCounts, type FilesOptions } from ".
 import { backupHealth, type BackupHealth } from "./runs.js";
 import type { D1Like, R2FilesLike, R2Like } from "./types.js";
 
-// What a site's backup module repeated: the nightly dump, a files pass per bucket, and the
-// status /health and the operator API read. The site says WHAT (its tables, its buckets); this
-// holds the wiring, so the same call backs up and reports every site.
-
+// The nightly dump, a files pass per bucket and the status /health reads: the site names its tables and
+// buckets, and this holds the wiring.
 export interface SiteFilesBackup<Env> extends FilesOptions {
   // The bucket to copy, read from the Worker's env.
   source: (env: Env) => R2FilesLike;
