@@ -8,6 +8,7 @@ import {
   D1_MAX_STATEMENT_BYTES,
   dumpDatabase,
   guardStatements,
+  rotationIds,
   runRestoreDrill,
   scratchName,
   type D1Like,
@@ -412,6 +413,7 @@ test("--bucket downloads the newest complete run, and only it, then drills it", 
       apiToken: "tok",
       bucket: "site-backups",
       maxAgeHours: null,
+      newest: true,
       fetchImpl: fakeR2(bucket, urls),
     });
 
@@ -438,6 +440,42 @@ test("--bucket downloads the newest complete run, and only it, then drills it", 
   });
   expect(denied.code).toBe(3);
   expect(denied.lines.join("\n")).not.toContain("wrong-token");
+
+  const days = ["2026-11-24", "2026-11-17", "2026-11-10", "2026-10-31", "2026-10-30", "2026-09-30"];
+  const all = [older.run_id, newer.run_id];
+  for (const d of [...days].reverse())
+    all.push((await dumpDatabase(src, bucket, { now: new Date(`${d}T09:00:00.000Z`) })).run_id);
+  const turns = rotationIds(all);
+  expect(turns.map((id) => id.slice(0, 10))).toEqual([
+    ...days.slice(0, 4),
+    "2026-09-30",
+    "2026-09-27",
+  ]);
+  const week = 7 * 86_400_000;
+  const drill = (at: Date, maxAgeHours: number | null) =>
+    drillFromBucket({
+      accountId: "acct",
+      apiToken: "tok",
+      bucket: "site-backups",
+      now: at,
+      maxAgeHours,
+      fetchImpl: fakeR2(bucket, []),
+    });
+  const first = new Date("2026-11-25T12:00:00.000Z");
+  const picked = new Set<string>();
+  for (let w = 0; w < turns.length; w++) {
+    const at = new Date(first.getTime() + w * week);
+    const { lines } = await drill(at, null);
+    expect(lines[0]).toContain(turns[Math.floor(at.getTime() / week) % turns.length]);
+    picked.add(lines[0]);
+  }
+  expect(picked.size).toBe(turns.length);
+  const offNewest = [...Array(turns.length).keys()]
+    .slice(1)
+    .find((w) => Math.floor((first.getTime() + w * week) / week) % turns.length !== 0);
+  const stale = await drill(new Date(first.getTime() + (offNewest ?? 0) * week), 48);
+  expect(stale.code).toBe(1);
+  expect(stale.lines.join("\n")).toMatch(/FAIL newest: last complete dump was/);
 });
 
 test("only node.ts imports node:, so the package entry bundles into a Worker", () => {
