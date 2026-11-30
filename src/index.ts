@@ -34,6 +34,8 @@ export {
   backupHealth,
   latestDump,
   pruneDumps,
+  rotatedDump,
+  rotationIds,
   selectStaleRuns,
   type RunRef,
   type SelectOptions,

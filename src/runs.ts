@@ -86,6 +86,36 @@ export async function latestDump(
   return null;
 }
 
+// The runs a rotating drill walks, newest first: the newest, then the newest of each older ISO week and month.
+export function rotationIds(ids: string[]): string[] {
+  const sorted = [...ids].sort(newestFirst);
+  const seen = new Set<string>();
+  return sorted.filter((id, i) => {
+    const day = id.slice(0, 10);
+    const keys = [`w${mondayOf(day)}`, `m${day.slice(0, 7)}`];
+    const fresh = i === 0 || keys.some((k) => !seen.has(k));
+    for (const k of keys) seen.add(k);
+    return fresh;
+  });
+}
+
+// This week's complete run of the rotation, one candidate per week (the next when it is incomplete).
+export async function rotatedDump(
+  bucket: R2Like,
+  options: { prefix?: string; now?: Date } = {},
+): Promise<LatestDump | null> {
+  const prefix = options.prefix ?? DEFAULT_PREFIX;
+  const ids = rotationIds(
+    (await runIdsOf(bucket, prefix)) ?? (await runsOf(bucket, prefix)).map((r) => r.id),
+  );
+  const week = Math.floor((options.now ?? new Date()).getTime() / (7 * DAY_MS));
+  for (let i = 0; i < ids.length; i++) {
+    const run = await completeRun(bucket, prefix, ids[(week + i) % ids.length]);
+    if (run) return run;
+  }
+  return null;
+}
+
 // The shape Capsid's /health reports under `backup`, which the console's operations
 // page reads as backup.age_hours. A failure to read is a warning, never an exception,
 // so a health route that calls this still answers.

@@ -12,7 +12,7 @@ import { COMPLETE_MARKER, DEFAULT_PREFIX, type CompleteMarker } from "./dump.js"
 import { assertScratchName, runRestoreDrill, type DrillResult, type Scratch } from "./drill.js";
 import { FILES_COMPLETE, FILES_PREFIX, filesBase, ownKeys, restoreFiles } from "./files.js";
 import { listAllKeys } from "./r2.js";
-import { latestDump } from "./runs.js";
+import { backupHealth, DEFAULT_STALE_HOURS, latestDump, rotatedDump } from "./runs.js";
 import type { D1Like, D1Statement, R2FilesLike, R2Like, R2ObjectLike } from "./types.js";
 
 // Where a stored key lives under root on disk. A key that would land outside root (a "..", an
@@ -164,7 +164,7 @@ export function sqliteScratch(): (name: string) => Promise<Scratch> {
   };
 }
 
-// Downloads the newest complete run under `prefix`, and only that run, into `root` as the
+// Downloads the complete run `pick` names (the newest by default), and only that run, into `root` as the
 // keys' paths, for a drill through directoryBucket(root). Its objects are the ones its marker
 // lists, then the marker. A listed object that is missing is left out, so the drill's own
 // checks fail on it. null when the bucket holds no complete run.
@@ -172,8 +172,9 @@ async function downloadLatestRun(
   bucket: RestBucket,
   root: string,
   prefix: string = DEFAULT_PREFIX,
+  pick: typeof latestDump = latestDump,
 ): Promise<{ prefix: string; objects: number } | null> {
-  const latest = await latestDump(bucket, { prefix });
+  const latest = await pick(bucket, { prefix });
   if (!latest) return null;
   const markerKey = `${latest.prefix}${COMPLETE_MARKER}`;
   const marker = JSON.parse(
@@ -207,14 +208,14 @@ export interface BucketDrillOptions {
   // sqlite unless d1 is asked for: the R2 credentials this needs do not ask for a D1 drill.
   backend?: string;
   maxAgeHours?: number | null;
+  newest?: boolean;
+  now?: Date;
   fetchImpl?: typeof fetch;
 }
 
-// The weekly drill in one call: the newest complete run downloaded from the bucket over the
-// R2 REST API into a temporary directory, drilled, and the directory removed. code is 0 when
-// every check passes, 1 when one fails, and 3 when the drill could not run (no credentials,
-// an API error); the first line says which. The token is sent only as the Authorization
-// header and is never in a line.
+// The weekly drill in one call: this week's run of the rotation (rotatedDump, or the newest with `newest`) downloaded
+// over the R2 REST API into a temporary directory, drilled, and removed. code is 0 passed, 1 a check failed, 3 could
+// not run; the first line says which. The token is sent only as the Authorization header and is never in a line.
 export async function drillFromBucket(
   options: BucketDrillOptions,
 ): Promise<{ code: 0 | 1 | 3; lines: string[] }> {
@@ -233,20 +234,42 @@ export async function drillFromBucket(
   const root = mkdtempSync(join(tmpdir(), "d1-dump-bucket-"));
   try {
     const bucket = cloudflareBucket(accountId, apiToken, options.bucket, options.fetchImpl);
-    const downloaded = await downloadLatestRun(bucket, root, options.prefix);
+    const rotate = !options.newest;
+    const downloaded = await downloadLatestRun(
+      bucket,
+      root,
+      options.prefix,
+      rotate ? (b, o) => rotatedDump(b, { ...o, now: options.now }) : latestDump,
+    );
+    const newest = rotate ? await latestDump(bucket, { prefix: options.prefix }) : null;
+    const rotated = rotate && newest !== null && downloaded?.prefix !== newest.prefix;
     const result = await runRestoreDrill(directoryBucket(root), {
       createScratch:
         backend === "d1"
           ? cloudflareScratch(accountId, apiToken, options.fetchImpl)
           : sqliteScratch(),
       prefix: downloaded?.prefix,
-      maxAgeHours: options.maxAgeHours,
+      maxAgeHours: rotated ? null : options.maxAgeHours,
     });
-    const [verdict, ...checks] = drillLines(result, backend);
+    const [, ...checks] = drillLines(result, backend);
+    const maxAge = options.maxAgeHours === undefined ? DEFAULT_STALE_HOURS : options.maxAgeHours;
+    const stale =
+      rotated && maxAge !== null
+        ? (
+            await backupHealth(bucket, {
+              prefix: options.prefix,
+              now: options.now,
+              staleHours: maxAge,
+            })
+          ).warning
+        : undefined;
+    if (rotated && maxAge !== null)
+      checks.push(`  ${stale ? "FAIL" : "ok  "} newest: ${stale ?? `${newest.prefix} is fresh`}`);
+    const ok = result.ok && !stale;
     return {
-      code: result.ok ? 0 : 1,
+      code: ok ? 0 : 1,
       lines: [
-        verdict,
+        `restore drill ${ok ? "PASSED" : "FAILED"}: ${result.run ?? "no dump"} into ${result.scratch} (${backend})${rotated ? " [rotation]" : ""}`,
         `downloaded ${downloaded ? `${downloaded.objects} objects of ${downloaded.prefix}` : "nothing: no complete run"} from ${options.bucket}`,
         ...checks,
       ],
