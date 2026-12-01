@@ -29,7 +29,7 @@
     "changeset": "changeset"
   },
   "devDependencies": {
-    "@changesets/cli": "3.0.3",
+    "@changesets/cli": "3.1.0",
     "@dustinedwards/devkit": "github:DrDustinEdwards/devkit#v0.70.0",
     "@types/node": "26.6.11",
     "@vitest/coverage-v8": "5.1.2",
@@ -42,7 +42,7 @@
   },
   "overrides": {
     "miniflare": {
-      "undici": "8.13.1",
+      "undici": "8.14.0",
       "sharp": "0.35.5"
     }
   },
