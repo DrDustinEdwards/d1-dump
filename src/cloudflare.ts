@@ -91,7 +91,12 @@ export function cloudflareScratch(
         return (await send(queries)) as Array<{ results: T[] }>;
       },
     };
-    return { db, delete: async () => void (await call("DELETE", `/d1/database/${id}`)) };
+    return {
+      db,
+      delete: async () => {
+        await call("DELETE", `/d1/database/${id}`);
+      },
+    };
   };
 }
 
