@@ -40,7 +40,12 @@ function scratchOf(db: D1Like) {
     state,
     createScratch: async (name: string) => {
       state.names.push(name);
-      return { db, delete: async () => void state.deleted++ };
+      return {
+        db,
+        delete: async () => {
+          state.deleted++;
+        },
+      };
     },
   };
 }
