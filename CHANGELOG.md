@@ -1,5 +1,11 @@
 # @dustinedwards/d1-dump
 
+## 0.19.1
+
+### Patch Changes
+
+- Scratch-database cleanup returns nothing through a plain block body, which Oxlint 1.96 requires (no meaningless `void`).
+
 ## 0.19.0
 
 ### Minor Changes
