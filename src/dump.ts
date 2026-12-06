@@ -99,8 +99,21 @@ export function runIdFor(now: Date): string {
   return now.toISOString().replace(/[:.]/g, "-");
 }
 
+// How far ahead of this machine's clock a run may be stamped before it is refused, or a pointer's run taken as a clock error.
+export const CLOCK_SKEW_MS = 10 * 60_000;
+
+// The time a run id names, or NaN when it is not one.
+function runTimeOf(runId: string): number {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z$/.exec(runId);
+  return m ? Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`) : Number.NaN;
+}
+
 export function runStart(options: { prefix?: string; now?: Date }) {
   const now = options.now ?? new Date();
+  if (now.getTime() > Date.now() + CLOCK_SKEW_MS)
+    throw new Error(
+      `d1-dump: refusing to stamp a dump ${now.toISOString()}, ahead of the clock by more than ${CLOCK_SKEW_MS / 60_000} minutes: a run stamped in the future would stay the newest after the clock is corrected`,
+    );
   const run_id = runIdFor(now);
   return {
     run_id,
@@ -292,15 +305,38 @@ export async function pointedRun(bucket: R2Like, key: string): Promise<string | 
   }
 }
 
-// Points the prefix's pointer at this run, unless it already names a newer one (two runs that
-// overlapped finishing out of order). Run ids sort as their times do.
+// Points the prefix's pointer at this run, unless it already names a newer one (two runs that overlapped finishing out of
+// order). Run ids sort as their times do. A pointer naming a run stamped beyond the clock's skew is a clock error, not a newer
+// run, so it is replaced. The write is conditional on the pointer being as read, so two runs finishing together cannot leave
+// the older one last: the loser reads again and decides again.
 async function advancePointer(bucket: R2Like, result: DumpResult): Promise<void> {
   const base = result.prefix.slice(0, result.prefix.length - result.run_id.length - 1);
   const key = latestPointerKey(base);
-  const named = await pointedRun(bucket, key);
-  if (named && named > result.run_id) return;
   const pointer: LatestPointer = { run_id: result.run_id, exported_at: result.exported_at };
-  await putSmall(bucket, key, JSON.stringify(pointer), JSON_TYPE);
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const obj = await bucket.get(key);
+    let named: string | null = null;
+    if (obj) {
+      try {
+        const id = (JSON.parse(await obj.text()) as Partial<LatestPointer>).run_id;
+        named = typeof id === "string" && id ? id : null;
+      } catch {
+        named = null;
+      }
+    }
+    if (named && named > result.run_id && !(runTimeOf(named) > Date.now() + CLOCK_SKEW_MS)) return;
+    const onlyIf = obj?.etag
+      ? { etagMatches: obj.etag }
+      : obj
+        ? undefined
+        : { etagDoesNotMatch: "*" };
+    const written = await putSmall(bucket, key, JSON.stringify(pointer), {
+      ...JSON_TYPE,
+      ...(onlyIf ? { onlyIf } : {}),
+    });
+    if (written !== null) return;
+  }
+  throw new Error(`d1-dump: the pointer ${key} kept changing under this run; it was not advanced`);
 }
 
 function sidecarsOf(options: DumpOptions): Record<string, unknown> {

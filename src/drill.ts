@@ -1,4 +1,4 @@
-import { COMPLETE_MARKER, SCHEMA_SIDECAR, type CompleteMarker } from "./dump.js";
+import { CLOCK_SKEW_MS, COMPLETE_MARKER, SCHEMA_SIDECAR, type CompleteMarker } from "./dump.js";
 import { readDumpJson } from "./gzip.js";
 import {
   missing,
@@ -191,7 +191,13 @@ export async function runRestoreDrill(bucket: R2Like, options: DrillOptions): Pr
       ({ marker } = await readRun(bucket, prefix));
       const maxAge = options.maxAgeHours === undefined ? DEFAULT_STALE_HOURS : options.maxAgeHours;
       const ageHours = (now.getTime() - Date.parse(marker.exported_at)) / 3_600_000;
-      if (maxAge !== null && !(ageHours <= maxAge)) {
+      if (ageHours < -CLOCK_SKEW_MS / 3_600_000) {
+        check(
+          "dump",
+          false,
+          `exported ${marker.exported_at}, ${(-ageHours).toFixed(1)}h after the drill: a dump from the future is a clock error, not a fresh dump`,
+        );
+      } else if (maxAge !== null && !(ageHours <= maxAge)) {
         check(
           "dump",
           false,

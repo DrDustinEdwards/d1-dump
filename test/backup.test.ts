@@ -450,3 +450,20 @@ test("createSiteBackup dumps, copies each bucket and reports one status", async 
   expect(after.warning).toBeUndefined();
   await expect(site.runFilesBackup(env, ["nope"])).rejects.toThrow("no files backup named nope");
 });
+
+test("restoreFiles throws, rather than report complete, when a listed copy cannot be read", async () => {
+  const backup = bytesOut(bucket as unknown as R2FilesLike);
+  await media.put("a.txt", "first");
+  await media.put("b.txt", "second");
+  await backupFiles(bytesOut(media), backup, { name: "media", now: NOW });
+  await media.delete("a.txt");
+  await media.delete("b.txt");
+  const vanishing: R2FilesLike = {
+    ...backup,
+    get: async (key) => (key.endsWith("b.txt") ? null : backup.get(key)),
+  };
+  await expect(restoreFiles(vanishing, media, { name: "media", apply: true })).rejects.toThrow(
+    /b\.txt was listed but could not be read; 1 written so far/,
+  );
+  expect(await (await media.get("a.txt"))?.text()).toBe("first");
+});

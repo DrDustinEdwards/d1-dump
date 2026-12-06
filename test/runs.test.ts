@@ -8,7 +8,6 @@ import {
   runIdFor,
   selectStaleRuns,
   writeCompleteMarker,
-  type DumpResult,
   type R2Like,
 } from "../src/index.js";
 import { sandbox } from "./helpers.js";
@@ -33,6 +32,23 @@ async function run(at: string, complete: boolean): Promise<string> {
       JSON.stringify({ exported_at: at, keys: [], tables: [], fts: [], excluded: [] }),
     );
   return id;
+}
+
+// A complete marker for a run at `at`, which also points the pointer at it.
+async function markRun(to: R2Like, at: string): Promise<void> {
+  const run_id = runIdFor(new Date(at));
+  await writeCompleteMarker(to, {
+    run_id,
+    prefix: `${P}${run_id}/`,
+    exported_at: at,
+    keys: [],
+    tables: [],
+    fts: [],
+    excluded: [],
+    checksums: {},
+    shadow_skipped: [],
+    complete: false,
+  });
 }
 
 async function runIds(): Promise<string[]> {
@@ -74,21 +90,8 @@ test("backup health reports the newest complete dump in Capsid's /health shape, 
   expect(lists).toBe(1);
   // Each marker write points the pointer beside the prefix at its run, and then the newest dump is found with no list.
   const marked = async (at: string) => {
-    const run_id = runIdFor(new Date(at));
-    const dump: DumpResult = {
-      run_id,
-      prefix: `${P}${run_id}/`,
-      exported_at: at,
-      keys: [],
-      tables: [],
-      fts: [],
-      excluded: [],
-      checksums: {},
-      shadow_skipped: [],
-      complete: false,
-    };
-    await writeCompleteMarker(counted, dump);
-    return run_id;
+    await markRun(counted, at);
+    return runIdFor(new Date(at));
   };
   lists = 0;
   const newer = await marked("2026-09-28T09:00:00.000Z");
@@ -395,4 +398,49 @@ test("a prune never empties the bucket or touches a folder that is not a run, an
   await run("2099-01-01T00:00:00Z", true);
   const health = await backupHealth(bucket, { now: new Date("2026-11-07T00:00:00Z") });
   expect(health.warning).toMatch(/future/);
+});
+
+test("a dump stamped ahead of the clock is refused, and a future pointer does not hold the pointer once the clock is right", async () => {
+  const future = new Date(Date.now() + 3 * 3_600_000);
+  const { dumpDatabase } = await import("../src/index.js");
+  const { sandbox: box } = await import("./helpers.js");
+  const { src, dispose: done } = await box();
+  try {
+    await expect(dumpDatabase(src, bucket, { now: future })).rejects.toThrow(/ahead of the clock/);
+    // A pointer left by a clock that was wrong: it names a run stamped hours ahead.
+    const bogus = runIdFor(future);
+    await bucket.put(
+      latestPointerKey(P),
+      JSON.stringify({ run_id: bogus, exported_at: future.toISOString() }),
+    );
+    const real = new Date();
+    const run_id = runIdFor(real);
+    await markRun(bucket, real.toISOString());
+    expect(JSON.parse(await (await bucket.get(latestPointerKey(P)))!.text()).run_id).toBe(run_id);
+  } finally {
+    await done();
+  }
+});
+
+test("two runs finishing together leave the pointer on the newer, whatever order they write in", async () => {
+  const ids = ["2026-09-28T09:00:00.000Z", "2026-09-25T09:00:00.000Z"].map((at) => ({
+    at,
+    id: runIdFor(new Date(at)),
+  }));
+  // The older run reads the pointer first, the newer writes, then the older writes: a conditional write refuses it.
+  let raceOnce = true;
+  const racing: R2Like = {
+    ...bucket,
+    list: (o) => bucket.list(o),
+    get: (k) => bucket.get(k),
+    put: async (k, v, o) => {
+      if (k === latestPointerKey(P) && raceOnce) {
+        raceOnce = false;
+        await bucket.put(k, JSON.stringify({ run_id: ids[0].id, exported_at: ids[0].at }));
+      }
+      return bucket.put(k, v, o);
+    },
+  };
+  await markRun(racing, ids[1].at);
+  expect(JSON.parse(await (await bucket.get(latestPointerKey(P)))!.text()).run_id).toBe(ids[0].id);
 });
