@@ -74,21 +74,50 @@ export function standardProblems(
 export const CREDENTIAL_COLUMN =
   /password|passwd|passphrase|secret|token|(?:api|access|encryption|signing|private)_?key|credential|refresh_?hash|code_?hash|recovery_?code|(?:^|_)otp(?:_|$)|(?:^|_)jwt(?:_|$)/i;
 
-// The column names a CREATE TABLE statement declares, constraints left out.
+// The column names a CREATE TABLE statement declares, constraints left out. The statement is read the way SQLite
+// reads it: a comma or parenthesis inside a comment, a quoted string (a default) or a quoted name (an identifier)
+// splits nothing, so a comment between two columns cannot hide the second one from the credential check.
 export function columnNames(sql: string): string[] {
-  const open = sql.indexOf("(");
-  const close = sql.lastIndexOf(")");
-  if (open < 0 || close < open) return [];
   const parts: string[] = [];
   let depth = 0;
   let current = "";
-  for (const ch of sql.slice(open + 1, close)) {
-    if (ch === "(") depth += 1;
-    if (ch === ")") depth -= 1;
-    if (ch === "," && depth === 0) {
+  scan: for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (sql.startsWith("--", i)) {
+      const end = sql.indexOf("\n", i);
+      if (end < 0) break;
+      i = end;
+      continue;
+    }
+    if (sql.startsWith("/*", i)) {
+      const end = sql.indexOf("*/", i + 2);
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`" || ch === "[") {
+      const close = ch === "[" ? "]" : ch;
+      let j = i + 1;
+      // A doubled quote is one quote inside the text.
+      while (j < sql.length && (sql[j] !== close || (close !== "]" && sql[j + 1] === close)))
+        j += sql[j] === close ? 2 : 1;
+      // A string is dropped; a name is kept whole, quotes and all.
+      if (ch !== "'" && depth > 0) current += sql.slice(i, j + 1);
+      i = j;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      if (depth === 1) continue;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) break scan;
+    } else if (ch === "," && depth === 1) {
       parts.push(current);
       current = "";
-    } else current += ch;
+      continue;
+    }
+    if (depth > 0) current += ch;
   }
   parts.push(current);
   const names: string[] = [];

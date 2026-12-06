@@ -1,6 +1,6 @@
 {
   "baseline": {
-    "measured_at": "066f6a7",
+    "measured_at": "7b2a996",
     "knip": {
       "files": 1
     },
@@ -18,12 +18,12 @@
     "size": {},
     "tests": {
       "files": 6,
-      "cases": 71
+      "cases": 73
     },
     "comments": {
-      "lines": 461,
-      "code": 4438,
-      "percentage": 9.41
+      "lines": 469,
+      "code": 4625,
+      "percentage": 9.21
     }
   }
 }
