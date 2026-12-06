@@ -5,7 +5,7 @@ import {
   type DumpOptions,
   type DumpResult,
 } from "./dump.js";
-import { pruneDumps, type PruneResult, type RetentionPolicy } from "./runs.js";
+import { pruneDumps, type PruneResult, type RetentionPolicy } from "./retention.js";
 import { countSql, dumpableTables, readPlan, type SchemaEntry } from "./schema.js";
 import type { D1Like, R2Like } from "./types.js";
 
