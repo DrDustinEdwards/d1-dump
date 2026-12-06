@@ -1,88 +1,24 @@
-import { createReadStream, createWriteStream, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createReadStream, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { cloudflareBucket, cloudflareScratch, type RestBucket } from "./cloudflare.js";
 import { COMPLETE_MARKER, DEFAULT_PREFIX, type CompleteMarker } from "./dump.js";
-import { assertScratchName, runRestoreDrill, type DrillResult, type Scratch } from "./drill.js";
-import { FILES_COMPLETE, FILES_PREFIX, filesBase, ownKeys, restoreFiles } from "./files.js";
+import { runRestoreDrill, type DrillResult } from "./drill.js";
+import { FILES_COMPLETE, FILES_PREFIX, filesBase, ownKeys } from "./files.js";
+import { restoreFiles } from "./restore-files.js";
+import { directoryBucket, fromWeb, pathInside, saveUnder, walkKeys } from "./node-bucket.js";
+import { sqliteScratch } from "./node-sqlite.js";
 import { listAllKeys } from "./r2.js";
 import { backupHealth, DEFAULT_STALE_HOURS, latestDump, rotatedDump } from "./runs.js";
-import type { D1Like, D1Statement, R2FilesLike, R2Like, R2ObjectLike } from "./types.js";
+import type { R2FilesLike, R2ObjectLike } from "./types.js";
 
-// Where a stored key lives under root on disk. A key that would land outside root (a "..", an
-// absolute name) throws, because keys come from a bucket and a crafted one must not write or
-// read anywhere else. Every key-to-path in this file goes through it.
-export function pathInside(root: string, key: string): string {
-  const base = resolve(root);
-  const path = resolve(base, ...key.split("/"));
-  if (isAbsolute(key) || !path.startsWith(base + sep))
-    throw new Error(`d1-dump: ${key} is outside ${root}`);
-  return path;
-}
-
-// The value, or `fallback` when the file or directory is not there.
-async function unlessMissing<T, F>(read: Promise<T>, fallback: F): Promise<T | F> {
-  return read.catch((err: NodeJS.ErrnoException) => {
-    if (err.code === "ENOENT") return fallback;
-    throw err;
-  });
-}
-
-async function saveUnder(root: string, key: string, body: Readable): Promise<void> {
-  const path = pathInside(root, key);
-  await mkdir(dirname(path), { recursive: true });
-  await pipeline(body, createWriteStream(path));
-}
-
-const fromWeb = (body: unknown) => Readable.fromWeb(body as NodeReadableStream<Uint8Array>);
-
-// Every file under dir as a "/"-joined key relative to root; a missing directory yields none.
-async function walkKeys(root: string, dir: string): Promise<string[]> {
-  const out: string[] = [];
-  const entries = await unlessMissing(readdir(dir, { withFileTypes: true }), []);
-  for (const entry of entries) {
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...(await walkKeys(root, path)));
-    else out.push(relative(root, path).split(sep).join("/"));
-  }
-  return out;
-}
-
-// A downloaded dump as an R2Like, read only, for a drill run from Node. `root` holds the
-// keys as paths: <root>/backups/json/<run id>/<table>.json. Not exported from the package
-// entry, which has to stay free of node: imports so a Worker can bundle it.
-export function directoryBucket(root: string): R2Like {
-  const readOnly = async (): Promise<never> => {
-    throw new Error("d1-dump: a directory bucket is read only");
-  };
-  return {
-    get: async (key) => {
-      const bytes = await unlessMissing(readFile(pathInside(root, key)), null);
-      if (bytes === null) return null;
-      const copy = bytes.buffer.slice(
-        bytes.byteOffset,
-        bytes.byteOffset + bytes.byteLength,
-      ) as ArrayBuffer;
-      return { text: async () => bytes.toString("utf8"), arrayBuffer: async () => copy };
-    },
-    list: async ({ prefix = "" }) => ({
-      objects: (await walkKeys(root, root))
-        .filter((k) => k.startsWith(prefix))
-        .sort()
-        .map((key) => ({ key })),
-      truncated: false,
-    }),
-    put: readOnly,
-    delete: readOnly,
-    createMultipartUpload: readOnly,
-  };
-}
+// The drill's Node side, in three files: the directory bucket (node-bucket.ts), the SQLite scratch database
+// (node-sqlite.ts) and the drills that use them (here). They stay importable from here.
+export { directoryBucket, pathInside } from "./node-bucket.js";
+export { sqliteScratch } from "./node-sqlite.js";
 
 type Backend = "sqlite" | "d1";
 
@@ -103,64 +39,6 @@ export function pickBackend(
   return {
     backend,
     why: asked ? "asked for" : "the default; --backend d1 uses a scratch D1 database",
-  };
-}
-
-// A scratch database in a local SQLite file, for a drill that must hold no Cloudflare
-// credential. node:sqlite is built into Node (unflagged since 22.13; this package
-// already needs 24.14.1) and carries FTS5. The file lives in a directory of its own,
-// named restore-drill-<date>-<pid>, and delete() closes it and removes the directory,
-// then checks it is gone.
-export function sqliteScratch(): (name: string) => Promise<Scratch> {
-  return async (name) => {
-    assertScratchName(name);
-    const dir = mkdtempSync(join(tmpdir(), `${name}-`));
-    const file = join(dir, `${name}.sqlite`);
-    const sqlite = new DatabaseSync(file);
-
-    // D1 binds a BLOB as an array of byte values and refuses undefined; SQLite takes bytes.
-    const sqlValues = (values: unknown[]): SQLInputValue[] =>
-      values.map((v) => (Array.isArray(v) ? Uint8Array.from(v as number[]) : (v as SQLInputValue)));
-    const rowsOf = (sql: string, values: unknown[]) =>
-      sqlite
-        .prepare(sql)
-        .all(...sqlValues(values))
-        .map((r) => ({ ...r }));
-
-    const statement = (
-      sql: string,
-      values: unknown[] = [],
-    ): D1Statement & { exec(): { results: unknown[] } } => ({
-      bind: (...next) => statement(sql, next),
-      all: (async <T>() => ({ results: rowsOf(sql, values) as T[] })) as D1Statement["all"],
-      run: async () => sqlite.prepare(sql).run(...sqlValues(values)),
-      exec: () => ({ results: rowsOf(sql, values) }),
-    });
-    const db: D1Like = {
-      prepare: (sql) => statement(sql),
-      // One batch is one transaction, as D1's is: all of it lands or none of it does.
-      batch: async <T>(statements: D1Statement[]) => {
-        sqlite.exec("BEGIN");
-        try {
-          const out = statements.map(
-            (s) => (s as ReturnType<typeof statement>).exec() as { results: T[] },
-          );
-          sqlite.exec("COMMIT");
-          return out;
-        } catch (err) {
-          sqlite.exec("ROLLBACK");
-          throw err;
-        }
-      },
-    };
-    return {
-      db,
-      delete: async () => {
-        sqlite.close();
-        rmSync(dir, { recursive: true, force: true });
-        if (existsSync(dir)) throw new Error(`${dir} is still there after the delete`);
-      },
-    };
   };
 }
 

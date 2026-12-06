@@ -27,23 +27,25 @@ export {
 } from "./backup.js";
 export { restoreDump, type RestoreOptions, type RestoreResult } from "./restore.js";
 export {
-  DEFAULT_MIN_KEPT,
-  DEFAULT_RETENTION,
-  DEFAULT_RETENTION_DAYS,
   DEFAULT_STALE_HOURS,
   backupHealth,
   latestDump,
-  pruneDumps,
   rotatedDump,
   rotationIds,
-  selectStaleRuns,
-  type RunRef,
-  type SelectOptions,
   type BackupHealth,
   type LatestDump,
+} from "./runs.js";
+export {
+  DEFAULT_MIN_KEPT,
+  DEFAULT_RETENTION,
+  DEFAULT_RETENTION_DAYS,
+  pruneDumps,
+  selectStaleRuns,
   type PruneResult,
   type RetentionPolicy,
-} from "./runs.js";
+  type RunRef,
+  type SelectOptions,
+} from "./retention.js";
 export { readDumpJson } from "./gzip.js";
 export { listAllKeys } from "./r2.js";
 export { readPlan, type FtsMode, type FtsTable, type Plan, type SchemaEntry } from "./schema.js";
@@ -64,15 +66,17 @@ export {
   SOURCE_ETAG,
   backupFiles,
   filesHealth,
-  restoreFiles,
   type FilesComplete,
   type FilesCounts,
   type FilesOptions,
   type FilesResult,
+} from "./files.js";
+export {
+  restoreFiles,
   type RestoreFilesCounts,
   type RestoreFilesOptions,
   type RestoreFilesResult,
-} from "./files.js";
+} from "./restore-files.js";
 export {
   D1_MAX_STATEMENT_BYTES,
   SCRATCH_PREFIX,

@@ -491,13 +491,15 @@ test("--bucket downloads the newest complete run, and only it, then drills it", 
   expect(stale.lines.join("\n")).toMatch(/FAIL newest: last complete dump was/);
 });
 
-test("only node.ts imports node:, so the package entry bundles into a Worker", () => {
+test("only the node*.ts files import node:, so the package entry bundles into a Worker", () => {
   const dir = join(import.meta.dirname, "..", "src");
   const files = readdirSync(dir).filter((f) => f.endsWith(".ts"));
   expect(files.length).toBeGreaterThanOrEqual(11);
   const withNode = files.filter((f) => /from "node:/.test(readFileSync(join(dir, f), "utf8")));
-  expect(withNode.sort()).toEqual(["node.ts"]);
-  expect(readFileSync(join(dir, "index.ts"), "utf8")).not.toMatch(/\.\/(cli|node)\.js/);
+  expect(withNode.sort()).toEqual(["node-bucket.ts", "node-sqlite.ts", "node.ts"]);
+  expect(readFileSync(join(dir, "index.ts"), "utf8")).not.toMatch(
+    /\.\/(cli|node(-bucket|-sqlite)?)\.js/,
+  );
 });
 
 test("drill-files restores a sample of each files backup into scratch and checks the bytes against the copy and its etag", async () => {
