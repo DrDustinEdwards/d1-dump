@@ -4,6 +4,7 @@ import {
   BackupIncomplete,
   COMPLETE_MARKER,
   CREDENTIAL_COLUMN,
+  columnNames,
   backupFiles,
   createSiteBackup,
   filesHealth,
@@ -293,6 +294,35 @@ test("restoreFiles is a dry run by default, puts back what is missing, and overw
   expect(await (await media.get("img/c.txt"))?.text()).toBe("original");
 });
 
+test("restoreFiles stopped by its write budget goes on from `after` and restores every file once", async () => {
+  const backup = bytesOut(bucket as unknown as R2FilesLike);
+  for (const key of ["a.txt", "b.txt", "img/c.txt", "img/d.txt"])
+    await media.put(key, `body ${key}`);
+  await backupFiles(bytesOut(media), backup, { name: "media", now: NOW });
+  for (const key of ["a.txt", "b.txt", "img/c.txt", "img/d.txt"]) await media.delete(key);
+
+  let after: string | undefined;
+  let written = 0;
+  let runs = 0;
+  for (;;) {
+    const run = await restoreFiles(backup, media, {
+      name: "media",
+      apply: true,
+      maxObjects: 1,
+      after,
+    });
+    runs++;
+    written += run.counts.written;
+    if (run.complete) break;
+    expect(run.after).not.toBeNull();
+    after = run.after ?? undefined;
+    expect(runs).toBeLessThan(10);
+  }
+  expect(written).toBe(4);
+  for (const key of ["a.txt", "b.txt", "img/c.txt", "img/d.txt"])
+    expect(await (await media.get(key))?.text()).toBe(`body ${key}`);
+});
+
 test("the credential pattern names passphrase, one-time code and key columns, not footprint", () => {
   for (const name of [
     "passphrase",
@@ -305,6 +335,44 @@ test("the credential pattern names passphrase, one-time code and key columns, no
     expect(CREDENTIAL_COLUMN.test(name), name).toBe(true);
   for (const name of ["footprint", "session_id"])
     expect(CREDENTIAL_COLUMN.test(name), name).toBe(false);
+});
+
+test("columnNames reads a CREATE the way SQLite does: comments, strings and quoted names split nothing", () => {
+  // A comma in a comment used to end a column early and turn the next word into a "constraint", hiding `token`.
+  expect(columnNames("CREATE TABLE t (\n id INTEGER, -- the id, unique\n token TEXT\n)")).toEqual([
+    "id",
+    "token",
+  ]);
+  expect(columnNames("CREATE TABLE t (id INTEGER, /* a, primary */ token TEXT)")).toEqual([
+    "id",
+    "token",
+  ]);
+  // A parenthesis or comma inside a default string.
+  expect(columnNames("CREATE TABLE t (id INTEGER, note TEXT DEFAULT '(', token TEXT)")).toEqual([
+    "id",
+    "note",
+    "token",
+  ]);
+  expect(columnNames("CREATE TABLE t (note TEXT DEFAULT 'a, b', token TEXT)")).toEqual([
+    "note",
+    "token",
+  ]);
+  // Quoted names, with a comma inside one.
+  expect(columnNames('CREATE TABLE "a,b" ("x,y" TEXT, `q` TEXT, [s t] TEXT)')).toEqual([
+    "x,y",
+    "q",
+    "s t",
+  ]);
+  // Constraints and FTS5 options are not columns; a generated column is.
+  expect(
+    columnNames(
+      "CREATE TABLE t (a INTEGER, b TEXT GENERATED ALWAYS AS (a * 2), PRIMARY KEY (a, b), CONSTRAINT u UNIQUE (b))",
+    ),
+  ).toEqual(["a", "b"]);
+  expect(columnNames("CREATE VIRTUAL TABLE f USING fts5(title, body, tokenize='porter')")).toEqual([
+    "title",
+    "body",
+  ]);
 });
 
 test("a run with a credential column is refused by default, and credentials: false turns the check off", async () => {

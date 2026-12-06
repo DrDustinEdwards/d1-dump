@@ -195,7 +195,7 @@ With `--dir` and no `--backend`, the drill uses sqlite even when the Cloudflare 
 
 The d1 backend's token needs to create and delete D1 databases, and that permission covers every database in the account, so keep it out of scheduled CI. It is read from the environment, sent only as the Authorization header, and never printed. `--prefix backups/json/<run id>/` pins a run (the newest complete one is used otherwise) and `--max-age-hours off` skips the freshness check. The exit code is 1 when any check fails.
 
-Seven checks run, and each reports what it read, so "ok" cannot mean "read nothing":
+Eight checks run, and each reports what it read, so "ok" cannot mean "read nothing":
 
 | Check        | Fails when                                                                                                                                                                                                                                                 |
 | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
