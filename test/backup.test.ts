@@ -48,6 +48,8 @@ test("a dump that passes every check is marked complete and pruned, though R2 re
     get: (key: string) => bucket.get(key),
     list: (options: Parameters<R2Like["list"]>[0]) => bucket.list(options),
     delete: (keys: string | string[]) => bucket.delete(keys),
+    createMultipartUpload: (key: string, options?: object) =>
+      bucket.createMultipartUpload(key, options),
   } as R2Like;
   const { dump, pruned } = await runCheckedBackup(src, limited, {
     now: NOW,
