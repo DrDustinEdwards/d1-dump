@@ -373,7 +373,8 @@ export async function restoreFiles(
     let write = false;
     if (!held) {
       counts.missing++;
-      if (restore.length < LISTED) restore.push(key);
+      // Listed now only on a dry run; an applied run lists a key once it is written.
+      if (!apply && restore.length < LISTED) restore.push(key);
       write = true;
     } else if (held.etag === copy.customMetadata?.[SOURCE_ETAG]) {
       counts.same++;
@@ -384,11 +385,15 @@ export async function restoreFiles(
     }
     if (write && apply) {
       const obj = await backup.get(copy.key);
-      if (obj) {
-        const { [SOURCE_ETAG]: _etag, ...customMetadata } = obj.customMetadata ?? {};
-        await target.put(key, obj.body, { httpMetadata: obj.httpMetadata, customMetadata });
-        counts.written++;
-      }
+      // A copy listed but gone when read was not restored: an incomplete restore must not report itself complete.
+      if (!obj)
+        throw new Error(
+          `d1-dump: the backup copy ${copy.key} was listed but could not be read; ${counts.written} written so far, ${key} not restored. Run again to go on`,
+        );
+      const { [SOURCE_ETAG]: _etag, ...customMetadata } = obj.customMetadata ?? {};
+      await target.put(key, obj.body, { httpMetadata: obj.httpMetadata, customMetadata });
+      counts.written++;
+      if (!held && restore.length < LISTED) restore.push(key);
     }
     after = key;
   }

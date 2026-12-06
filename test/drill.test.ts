@@ -207,6 +207,14 @@ test("a stale dump fails the drill, and maxAgeHours: null turns the check off", 
   }
 });
 
+test("a dump stamped in the future fails the drill instead of passing as fresh", async () => {
+  await dumpDatabase(src, bucket, { now: NOW });
+  const early = new Date("2026-09-27T01:00:00.000Z");
+  const result = await runRestoreDrill(bucket, { ...scratchOf(dst), now: early });
+  expect(checkOf(result, "dump")).toMatchObject({ ok: false });
+  expect(checkOf(result, "dump").detail).toMatch(/from the future is a clock error/);
+});
+
 test("an empty bucket fails the drill without creating a scratch database", async () => {
   const scratch = scratchOf(dst);
   const result = await runRestoreDrill(bucket, { ...scratch, now: LATER });

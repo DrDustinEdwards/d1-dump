@@ -29,12 +29,20 @@ export interface R2Like {
     key: string,
     value: string | Uint8Array,
     // sha256 (hex) makes R2 refuse the upload unless the bytes it received hash to it.
-    options?: { httpMetadata?: { contentType?: string }; sha256?: string },
+    // onlyIf makes an R2 binding write only when the object is as read (etagMatches) or absent (etagDoesNotMatch "*"), and
+    // answer null when it is not. A bucket that ignores it writes anyway.
+    options?: {
+      httpMetadata?: { contentType?: string };
+      sha256?: string;
+      onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string };
+    },
   ): Promise<unknown>;
   // arrayBuffer is what a gzip object (a dump written with `compress`) is read through.
-  get(
-    key: string,
-  ): Promise<{ text(): Promise<string>; arrayBuffer?(): Promise<ArrayBuffer> } | null>;
+  get(key: string): Promise<{
+    text(): Promise<string>;
+    arrayBuffer?(): Promise<ArrayBuffer>;
+    etag?: string;
+  } | null>;
   // `delimiter` groups the keys under each next "/" into delimitedPrefixes, so a listing can name the runs without
   // reading every key in them. An R2 binding does this; a bucket that answers without delimitedPrefixes is listed whole.
   list(options: { prefix?: string; cursor?: string; delimiter?: string }): Promise<{
