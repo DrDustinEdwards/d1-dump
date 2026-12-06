@@ -8,6 +8,7 @@ import {
   restoreDump,
   writeCompleteMarker,
   type D1Like,
+  type D1Statement,
   type R2Like,
 } from "../src/index.js";
 import {
@@ -353,4 +354,47 @@ test("pageRows fixes the page size, and a table named false is read whole in the
   await expect(dumpDatabase(src, bucket, { paged: { seq: { idColumn: "nope" } } })).rejects.toThrow(
     /no column nope/,
   );
+});
+
+test("a table edited and pruned while it is dumped still dumps and restores", async () => {
+  await exec(src, ["CREATE TABLE docs (id INTEGER PRIMARY KEY, v TEXT)"]);
+  for (let i = 1; i <= 12; i++)
+    await src.prepare("INSERT INTO docs VALUES (?1, 'old')").bind(i).run();
+  let mutated = false;
+  const spy: D1Like = {
+    prepare(sql) {
+      const stmt = src.prepare(sql);
+      if (!/FROM "docs" WHERE/.test(sql)) return stmt;
+      let bound = stmt;
+      const hooked: D1Statement = {
+        bind: (...v: unknown[]) => {
+          bound = stmt.bind(...v);
+          return hooked;
+        },
+        run: () => bound.run(),
+        all: async <T>() => {
+          const out = await bound.all<T>();
+          if (!mutated) {
+            mutated = true;
+            // After the first page: prune a row ahead and one behind, edit one ahead, add one past the end.
+            await exec(src, [
+              "DELETE FROM docs WHERE id IN (1, 5)",
+              "UPDATE docs SET v = 'new' WHERE id = 9",
+              "INSERT INTO docs VALUES (100, 'late')",
+            ]);
+          }
+          return out;
+        },
+      };
+      return hooked;
+    },
+    batch: (s) => src.batch(s),
+  };
+  const dumped = await dumpDatabase(spy, bucket, { now: NOW, paged: { docs: { pageRows: 3 } } });
+  expect(mutated).toBe(true);
+  await restoreDump(dst, bucket, dumped.prefix);
+  const got = await rows(dst, "SELECT id, v FROM docs ORDER BY id");
+  // 1 was read before it was pruned, 5 was pruned before its page, 9 was read after its edit, 100 is past the end.
+  expect(got.map((r) => r.id)).toEqual([1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12]);
+  expect(got.find((r) => r.id === 9)?.v).toBe("new");
 });

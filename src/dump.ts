@@ -29,7 +29,8 @@ export interface LatestPointer {
 
 // Every table is paged by default (see DEFAULT_PAGE_* below), so this is only an override.
 export interface PagedTable {
-  // The column the pages are keyed on, which must be unique and is read in ascending order. Defaults
+  // The column the pages are keyed on, which must be unique and is read in ascending order. A table
+  // named with one is also held to its snapshot row count, which catches a key that is not unique. Defaults
   // to the primary key (a single INTEGER column, or every column of a WITHOUT ROWID table's key) or,
   // for any other table, its rowid. Name one only to page on a column the default would not choose,
   // such as an AUTOINCREMENT id on a table whose key is something else.
@@ -249,9 +250,10 @@ async function* pages(
 //
 // Each table is read in keyset pages and streamed to R2 as one multipart object, so no table is wholly
 // in memory. Where each table ends is fixed in one D1 batch, which is one transaction, so rows added
-// after the dump began are left out and a row deleted during it fails the run (the pages would hold
-// fewer rows than the snapshot counted). A row changed during the dump may be read before or after the
-// change. A table named false in `paged` is read whole in that batch and is exact to the instant.
+// after the dump began are left out. A table that changes while it is dumped is still dumped: a row
+// deleted before its page is read is absent, one updated is read before or after the update, and each
+// row is read at most once, so the object is valid and restorable but not one instant. A table named
+// false in `paged` is read whole in that batch and is exact to the instant.
 // Throws on any failure, and then writes no marker.
 export async function dumpDatabase(
   db: D1Like,
@@ -342,9 +344,11 @@ export async function dumpDatabase(
       );
       rows = written.rows;
       checksums[key] = written.checksum;
-      // Fewer rows than the snapshot held means a repeated key was skipped or rows went away mid-dump: not a backup.
+      // A key the caller named may repeat, and a repeated key is skipped by the page after it, so only
+      // then is the count held to the snapshot's. The default keys are unique: a keyset page never skips
+      // a row, and a row deleted mid-dump is correctly absent, so the count may fall short of the snapshot's.
       const expected = Number(first?.n ?? 0);
-      if (rows !== expected)
+      if (paged[table] && (paged[table] as PagedTable).idColumn !== undefined && rows !== expected)
         throw new Error(
           `d1-dump: ${table} paged ${rows} rows but held ${expected} when the dump began`,
         );
