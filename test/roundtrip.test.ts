@@ -8,6 +8,7 @@ import {
   restoreDump,
   writeCompleteMarker,
   type D1Like,
+  type D1Statement,
   type R2Like,
 } from "../src/index.js";
 import {
@@ -268,4 +269,132 @@ test("one chunk is plain SHA-256, more are S3's composite of the chunks' digests
   const big = new Uint8Array(CHUNK_BYTES + 5).fill(7);
   const joined = Buffer.concat([sha(big.subarray(0, CHUNK_BYTES)), sha(big.subarray(CHUNK_BYTES))]);
   expect(await checksumOf(big)).toBe(`sha256-2:${sha(joined).toString("hex")}`);
+});
+
+// Every table is paged by default, whatever its key, and the dump restores row for row.
+test(
+  "every table is paged by default on its own key, in several pages, and restores row for row",
+  { timeout: 180_000 },
+  async () => {
+    await exec(src, [
+      "CREATE TABLE notes (slug TEXT PRIMARY KEY, body TEXT)",
+      "CREATE TABLE tags (post TEXT NOT NULL, tag TEXT NOT NULL, n INTEGER, PRIMARY KEY (post, tag)) WITHOUT ROWID",
+      "CREATE TABLE big (id INTEGER PRIMARY KEY, detail TEXT)",
+    ]);
+    const detail = "y".repeat(50_000);
+    for (let i = 1; i <= 120; i++) {
+      await src
+        .prepare("INSERT INTO big (id, detail) VALUES (?1, ?2)")
+        .bind(i * 3, detail)
+        .run();
+    }
+    const stmts: string[] = [];
+    for (let i = 0; i < 60; i++) {
+      stmts.push(`INSERT INTO notes VALUES ('s${59 - i}', 'body ${i}')`);
+      stmts.push(`INSERT INTO tags VALUES ('p${i % 7}', 't${i}', ${i})`);
+      stmts.push(
+        `INSERT INTO glossary (rowid, term, meaning) VALUES (${100 + i * 2}, 'w${i}', 'm${i}')`,
+      );
+    }
+    await exec(src, stmts);
+
+    const limits: Array<[string, number]> = [];
+    const spy: D1Like = {
+      prepare(sql) {
+        const m = /FROM "(\w+)" WHERE .* LIMIT (\d+)$/.exec(sql);
+        if (m) limits.push([m[1], Number(m[2])]);
+        return src.prepare(sql);
+      },
+      batch: (s) => src.batch(s),
+    };
+    const dumped = await dumpDatabase(spy, bucket, { now: NOW });
+    const count = (t: string) => limits.filter(([name]) => name === t);
+    // 20 rows first, then as many as 4 MiB holds at the rows' size, never the whole table at once.
+    expect(count("big").length).toBeGreaterThan(2);
+    expect(count("big")[0][1]).toBe(20);
+    expect(Math.max(...count("big").map(([, n]) => n))).toBeLessThan(120);
+    expect(count("notes").length).toBeGreaterThan(0);
+
+    const restored = await restoreDump(dst, bucket, dumped.prefix);
+    for (const t of dumped.tables)
+      expect(restored.tables.find((r) => r.name === t.name)?.rows).toBe(t.rows);
+    for (const sql of [
+      "SELECT id, detail FROM big ORDER BY id",
+      "SELECT * FROM notes ORDER BY slug",
+      "SELECT * FROM tags ORDER BY post, tag",
+      "SELECT rowid, term, meaning FROM glossary ORDER BY rowid",
+      "SELECT id, slug, body FROM posts ORDER BY id",
+    ])
+      expect(await rows(dst, sql)).toEqual(await rows(src, sql));
+  },
+);
+
+test("pageRows fixes the page size, and a table named false is read whole in the snapshot", async () => {
+  await exec(src, ["CREATE TABLE seq (id INTEGER PRIMARY KEY, v TEXT)"]);
+  for (let i = 1; i <= 11; i++) await src.prepare("INSERT INTO seq VALUES (?1, 'v')").bind(i).run();
+  const limits: number[] = [];
+  const spy: D1Like = {
+    prepare(sql) {
+      const m = /FROM "seq" WHERE .* LIMIT (\d+)$/.exec(sql);
+      if (m) limits.push(Number(m[1]));
+      return src.prepare(sql);
+    },
+    batch: (s) => src.batch(s),
+  };
+  const dumped = await dumpDatabase(spy, bucket, { now: NOW, paged: { seq: { pageRows: 4 } } });
+  expect(limits).toEqual([4, 4, 4]);
+  expect(dumped.tables.find((t) => t.name === "seq")?.rows).toBe(11);
+  limits.length = 0;
+  const whole = await dumpDatabase(spy, bucket, {
+    now: new Date("2026-09-28T09:00:00.000Z"),
+    paged: { seq: false, settings: false },
+  });
+  expect(limits).toEqual([]);
+  expect(whole.tables.find((t) => t.name === "seq")?.rows).toBe(11);
+  await expect(dumpDatabase(src, bucket, { paged: { seq: { idColumn: "nope" } } })).rejects.toThrow(
+    /no column nope/,
+  );
+});
+
+test("a table edited and pruned while it is dumped still dumps and restores", async () => {
+  await exec(src, ["CREATE TABLE docs (id INTEGER PRIMARY KEY, v TEXT)"]);
+  for (let i = 1; i <= 12; i++)
+    await src.prepare("INSERT INTO docs VALUES (?1, 'old')").bind(i).run();
+  let mutated = false;
+  const spy: D1Like = {
+    prepare(sql) {
+      const stmt = src.prepare(sql);
+      if (!/FROM "docs" WHERE/.test(sql)) return stmt;
+      let bound = stmt;
+      const hooked: D1Statement = {
+        bind: (...v: unknown[]) => {
+          bound = stmt.bind(...v);
+          return hooked;
+        },
+        run: () => bound.run(),
+        all: async <T>() => {
+          const out = await bound.all<T>();
+          if (!mutated) {
+            mutated = true;
+            // After the first page: prune a row ahead and one behind, edit one ahead, add one past the end.
+            await exec(src, [
+              "DELETE FROM docs WHERE id IN (1, 5)",
+              "UPDATE docs SET v = 'new' WHERE id = 9",
+              "INSERT INTO docs VALUES (100, 'late')",
+            ]);
+          }
+          return out;
+        },
+      };
+      return hooked;
+    },
+    batch: (s) => src.batch(s),
+  };
+  const dumped = await dumpDatabase(spy, bucket, { now: NOW, paged: { docs: { pageRows: 3 } } });
+  expect(mutated).toBe(true);
+  await restoreDump(dst, bucket, dumped.prefix);
+  const got = await rows(dst, "SELECT id, v FROM docs ORDER BY id");
+  // 1 was read before it was pruned, 5 was pruned before its page, 9 was read after its edit, 100 is past the end.
+  expect(got.map((r) => r.id)).toEqual([1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12]);
+  expect(got.find((r) => r.id === 9)?.v).toBe("new");
 });
