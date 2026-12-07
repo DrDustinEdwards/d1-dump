@@ -3,7 +3,8 @@ name: code-map
 # Nightly, devkit's shared code-map workflow measures this repository's modules and functions and publishes code-map.json
 # to the code-map branch, where the Capsid system explorer reads it. Never a gate on a pull request. Not on every push: a
 # run per merge took a runner while the account's 20 were the bottleneck (devkit README, "No second run on main").
-# Monday's run (its own cron line) and a manual one also run the Stryker chunks of stryker.config.mjs; the other nights
+# Stryker 9 reads TypeScript's compiler API, which TypeScript 7 (the repository's) does not ship, so the mutation command
+# gives Stryker its own TypeScript 5.9.3 beside it. Monday's run (its own cron line) and a manual one also run the Stryker chunks of stryker.config.mjs; the other nights
 # reuse its numbers and mark a function changed since as stale.
 
 on:
@@ -28,6 +29,6 @@ jobs:
     uses: DrDustinEdwards/devkit/.github/workflows/code-map.yml@272c51ee3b95763319eb39d5928a72df66972186 # v0.74.3
     with:
       coverage-command: npx vitest run --coverage.enabled --coverage.provider=v8 --coverage.reporter=json --coverage.include=src/**
-      mutation-command: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 4 * * 1') && 'npm i --no-save @stryker-mutator/core@9.6.1 @stryker-mutator/vitest-runner@9.6.1 && for c in drill dump restore runs rest; do STRYKER_CHUNK=$c npx stryker run; done' || '' }}
+      mutation-command: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 4 * * 1') && 'npm i --no-save @stryker-mutator/core@9.6.1 @stryker-mutator/vitest-runner@9.6.1 && npm i --no-save --no-audit --no-fund --ignore-scripts --prefix "$RUNNER_TEMP/ts5" typescript@5.9.3 && mkdir -p node_modules/@stryker-mutator/core/node_modules && cp -r "$RUNNER_TEMP/ts5/node_modules/typescript" node_modules/@stryker-mutator/core/node_modules/ && for c in drill dump restore runs rest; do STRYKER_CHUNK=$c npx stryker run; done' || '' }}
       mutation-file: reports/mutation/*.json
       timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 4 * * 1') && 120 || 20 }}
