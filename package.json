@@ -42,7 +42,7 @@
   },
   "overrides": {
     "miniflare": {
-      "undici": "8.14.0",
+      "undici": "8.14.1",
       "sharp": "0.35.6"
     }
   },
