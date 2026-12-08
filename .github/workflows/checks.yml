@@ -37,7 +37,7 @@ jobs:
       pull-requests: write
       id-token: write
       checks: write
-    uses: DrDustinEdwards/devkit/.github/workflows/pr.yml@272c51ee3b95763319eb39d5928a72df66972186 # v0.74.3
+    uses: DrDustinEdwards/devkit/.github/workflows/pr.yml@558a8d0674bb6afb16fdde48327367321aaec949 # v0.75.0
     with:
       review: true
       # A library, not a Worker.

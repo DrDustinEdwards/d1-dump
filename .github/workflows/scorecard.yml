@@ -24,4 +24,4 @@ jobs:
       actions: read
       security-events: write
       id-token: write
-    uses: DrDustinEdwards/devkit/.github/workflows/scorecard.yml@272c51ee3b95763319eb39d5928a72df66972186 # v0.74.3
+    uses: DrDustinEdwards/devkit/.github/workflows/scorecard.yml@558a8d0674bb6afb16fdde48327367321aaec949 # v0.75.0
