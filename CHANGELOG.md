@@ -1,5 +1,17 @@
 # @dustinedwards/d1-dump
 
+## 0.20.0
+
+### Minor Changes
+
+- Page every table by default. `dumpDatabase` used to read each table not named in `paged` with one `SELECT *` inside a single batch, so every such table was in memory at once and a large one could exceed D1's 50 MB result cap or a Worker's memory. Every table is now read in keyset pages (its INTEGER primary key, a WITHOUT ROWID table's key, or its rowid; 20 rows first, then about 4 MiB a page, at most 5,000 rows) and streamed to R2 as one multipart object, so the dump format, restore and the drill are unchanged. One batch still fixes where each table ends. Tables that are edited or pruned while the dump runs are dumped without failing (a deleted row is absent, an updated one is read before or after); only a table given an `idColumn` is still held to its snapshot row count. `paged` is now an override: `{ idColumn, pageRows }` (both optional) or `false` to read a small table whole inside the snapshot batch. Use `false` for a small table that must be exact. README: Paging, One instant, and the Node range note.
+
+### Patch Changes
+
+- The credential-column check reads a CREATE statement the way SQLite does. A comma in a comment between two columns, or a parenthesis in a default string, no longer hides a later column such as `token` from the check. README: the drill runs eight checks, not seven; the restoreFiles resume path has a test.
+- A dump stamped more than ten minutes ahead of the clock is refused, a pointer naming such a run is replaced by the next real dump, and the drill fails a dump from the future instead of passing it as fresh. The pointer write is conditional on the pointer as it was read, so two runs finishing together cannot leave the older run last. `restoreFiles` throws when a copy it listed cannot be read, rather than report a complete restore, and lists a key only once it is written.
+- Internal split with no change to the public API or behavior: the Node drill code is `node.ts` (the drills), `node-bucket.ts` (the directory bucket) and `node-sqlite.ts` (the SQLite scratch database); `restoreFiles` is in `restore-files.ts`; retention and `pruneDumps` are in `retention.ts`.
+
 ## 0.19.1
 
 ### Patch Changes
