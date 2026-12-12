@@ -19,4 +19,4 @@ concurrency:
 
 jobs:
   dependencies:
-    uses: DrDustinEdwards/devkit/.github/workflows/dependencies.yml@51e59e3c0f818b3a454c280d987d35d83c4bd8ee # v0.76.2
+    uses: DrDustinEdwards/devkit/.github/workflows/dependencies.yml@22aa462eaf6a28474454666d2059a7ce624482a2 # v0.76.3
