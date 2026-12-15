@@ -1,4 +1,4 @@
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { afterEach, beforeEach } from "vitest";
 import { checksumOf } from "../src/checksum.js";
 import type { D1Like, DrillResult, R2FilesLike, R2Like, StatementStats } from "../src/index.js";
@@ -11,12 +11,14 @@ export async function sandbox(): Promise<{
   media: R2FilesLike;
   dispose: () => Promise<void>;
 }> {
-  const mf = new Miniflare({
-    modules: true,
-    script: "export default { fetch() { return new Response('ok') } }",
-    d1Databases: ["SRC", "DST"],
-    r2Buckets: ["BUCKET", "MEDIA"],
-  });
+  const mf = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: "export default { fetch() { return new Response('ok') } }",
+      d1Databases: ["SRC", "DST"],
+      r2Buckets: ["BUCKET", "MEDIA"],
+    }),
+  );
   const src = (await mf.getD1Database("SRC")) as unknown as D1Like;
   const dst = (await mf.getD1Database("DST")) as unknown as D1Like;
   const bucket = (await mf.getR2Bucket("BUCKET")) as unknown as R2Like;
