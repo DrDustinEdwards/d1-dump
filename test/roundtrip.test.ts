@@ -154,6 +154,24 @@ test(
   },
 );
 
+test("a table that fits one part is written with one put, with the checksum a multipart upload would give", async () => {
+  let multipart = 0;
+  const counting: R2Like = {
+    ...bucket,
+    get: (k) => bucket.get(k),
+    list: (o) => bucket.list(o),
+    delete: (k) => bucket.delete(k),
+    put: (k, v, o) => bucket.put(k, v, o),
+    createMultipartUpload: (k, o) => {
+      multipart++;
+      return bucket.createMultipartUpload(k, o);
+    },
+  };
+  const dumped = await dumpDatabase(src, counting, { now: NOW });
+  expect(multipart).toBe(0);
+  await restoreDump(dst, bucket, dumped.prefix);
+});
+
 test("a failed write leaves no marker, so the run is not a complete dump", async () => {
   let puts = 0;
   const failing: R2Like = {
