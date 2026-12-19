@@ -169,7 +169,19 @@ test("a table that fits one part is written with one put, with the checksum a mu
   };
   const dumped = await dumpDatabase(src, counting, { now: NOW });
   expect(multipart).toBe(0);
+  const keys = Object.keys(dumped.checksums);
+  expect(keys.length).toBeGreaterThan(0);
+  for (const key of keys) {
+    const bytes = new Uint8Array(await readBytes(bucket, key));
+    expect(dumped.checksums[key]).toBe(await checksumOf(bytes));
+  }
   await restoreDump(dst, bucket, dumped.prefix);
+  for (const sql of [
+    "SELECT id, slug, body, hex(cover) AS cover FROM posts ORDER BY id",
+    "SELECT * FROM comments ORDER BY id",
+  ]) {
+    expect(await rows(dst, sql)).toEqual(await rows(src, sql));
+  }
 });
 
 test("a failed write leaves no marker, so the run is not a complete dump", async () => {
