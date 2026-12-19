@@ -62,7 +62,8 @@ export async function putChecked(
   return checksum;
 }
 
-// Writes `head`, then the rows a page at a time, then "]}", as one multipart object.
+// Writes `head`, then the rows a page at a time, then "]}", as one object: a single put when it fits one part
+// (most tables, so a small table costs one R2 call, not three), a multipart upload otherwise.
 // The bytes equal JSON.stringify of the whole object, holding at most one part and one
 // page in memory. With `gzip` the same bytes are compressed as they stream, and the object
 // holds the gzip of them.
@@ -73,7 +74,8 @@ export async function putJsonStreamed(
   pages: AsyncIterable<unknown[]>,
   gzip = false,
 ): Promise<{ rows: number; checksum: string }> {
-  const upload = await bucket.createMultipartUpload(key, gzip ? GZIP_TYPE : JSON_TYPE);
+  const type = gzip ? GZIP_TYPE : JSON_TYPE;
+  let upload: Awaited<ReturnType<R2Like["createMultipartUpload"]>> | undefined;
   const parts: R2UploadedPartLike[] = [];
   const encoder = new TextEncoder();
   let part = new Uint8Array(MULTIPART_PART_BYTES);
@@ -83,6 +85,7 @@ export async function putJsonStreamed(
   const flush = async () => {
     const bytes = part.slice(0, filled);
     digests.push(await chunkDigest(bytes));
+    upload ??= await bucket.createMultipartUpload(key, type);
     parts.push(await upload.uploadPart(parts.length + 1, bytes));
     part = new Uint8Array(MULTIPART_PART_BYTES);
     filled = 0;
@@ -128,13 +131,15 @@ export async function putJsonStreamed(
       await gzWriter.close();
       await pump;
     }
-    if (filled > 0 || parts.length === 0) await flush();
+    if (!upload)
+      return { rows, checksum: await putChecked(bucket, key, part.slice(0, filled), type) };
+    if (filled > 0) await flush();
     await upload.complete(parts);
     return { rows, checksum: await combineDigests(digests) };
   } catch (err) {
     await gzWriter?.abort(err).catch(() => {});
     // The abort's own failure is reported with the cause, never in place of it.
-    await upload.abort().catch((abortErr: unknown) => {
+    await upload?.abort().catch((abortErr: unknown) => {
       throw new AggregateError(
         [err, abortErr],
         `d1-dump: writing ${key} failed, and so did aborting its upload`,
