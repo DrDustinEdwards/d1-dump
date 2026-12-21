@@ -33,11 +33,11 @@
     "@dustinedwards/devkit": "github:DrDustinEdwards/devkit#v1.0.4",
     "@types/node": "26.6.12",
     "@vitest/coverage-v8": "5.1.2",
-    "miniflare": "5.20261208.1",
+    "miniflare": "5.20261216.0",
     "oxfmt": "0.82.0",
     "oxlint": "1.97.0",
     "oxlint-tsgolint": "7.0.2009",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "vitest": "5.1.2"
   },
   "overrides": {
