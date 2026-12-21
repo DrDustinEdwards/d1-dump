@@ -105,10 +105,16 @@ export async function putJsonStreamed(
   const pump = gz
     ? (async () => {
         const reader = gz.readable.getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) return;
-          await append(value);
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) return;
+            await append(value);
+          }
+        } catch (err) {
+          // A part the bucket refused: the writer is blocked on a reader that has stopped, so cancelling the reader fails it too.
+          await reader.cancel(err).catch(() => {});
+          throw err;
         }
       })()
     : null;

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { CHUNK_BYTES, checksumOf } from "../src/checksum.js";
 import { expect, test } from "vitest";
 import {
@@ -22,6 +22,18 @@ import {
   tableKey,
   useSeededSandbox,
 } from "./helpers.js";
+
+/** The bucket with some methods replaced. */
+function bucketWith(b: R2Like, over: Partial<R2Like>): R2Like {
+  return {
+    get: (k) => b.get(k),
+    list: (o) => b.list(o),
+    delete: (k) => b.delete(k),
+    put: (k, v, o) => b.put(k, v, o),
+    createMultipartUpload: (k, o) => b.createMultipartUpload(k, o),
+    ...over,
+  };
+}
 
 let src: D1Like;
 let dst: D1Like;
@@ -156,17 +168,12 @@ test(
 
 test("a table that fits one part is written with one put, with the checksum a multipart upload would give", async () => {
   let multipart = 0;
-  const counting: R2Like = {
-    ...bucket,
-    get: (k) => bucket.get(k),
-    list: (o) => bucket.list(o),
-    delete: (k) => bucket.delete(k),
-    put: (k, v, o) => bucket.put(k, v, o),
+  const counting = bucketWith(bucket, {
     createMultipartUpload: (k, o) => {
       multipart++;
       return bucket.createMultipartUpload(k, o);
     },
-  };
+  });
   const dumped = await dumpDatabase(src, counting, { now: NOW });
   expect(multipart).toBe(0);
   const keys = Object.keys(dumped.checksums);
@@ -183,6 +190,45 @@ test("a table that fits one part is written with one put, with the checksum a mu
     expect(await rows(dst, sql)).toEqual(await rows(src, sql));
   }
 });
+
+// A part the bucket refuses while the gzip stream still has bytes to write must fail the run, not leave the write waiting on a
+// reader that has stopped. Random digits do not compress, so 14 MB of rows is over one 8 MiB part gzipped.
+test(
+  "a refused part of a compressed streamed table fails the run, and the upload is aborted",
+  { timeout: 60_000 },
+  async () => {
+    await exec(src, ["CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, detail TEXT)"]);
+    for (let i = 0; i < 7; i++)
+      await src
+        .prepare("INSERT INTO audit (detail) VALUES (?1)")
+        .bind(randomBytes(1_500_000).toString("base64"))
+        .run();
+    let aborted = 0;
+    const refusing = bucketWith(bucket, {
+      createMultipartUpload: async (k, o) => {
+        const upload = await bucket.createMultipartUpload(k, o);
+        return {
+          ...upload,
+          uploadPart: async () => {
+            throw new Error("part refused");
+          },
+          abort: async () => {
+            aborted++;
+            await upload.abort();
+          },
+        };
+      },
+    });
+    await expect(
+      dumpDatabase(src, refusing, {
+        now: NOW,
+        compress: true,
+        paged: { audit: { idColumn: "id", pageRows: 2 } },
+      }),
+    ).rejects.toThrow("part refused");
+    expect(aborted).toBe(1);
+  },
+);
 
 test("a failed write leaves no marker, so the run is not a complete dump", async () => {
   let puts = 0;
