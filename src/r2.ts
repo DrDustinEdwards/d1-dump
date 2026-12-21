@@ -112,7 +112,7 @@ export async function putJsonStreamed(
             await append(value);
           }
         } catch (err) {
-          // A part the bucket refused: the writer is blocked on a reader that has stopped, so cancelling the reader fails it too.
+          // A part the bucket refused: the writer is blocked on a reader that has stopped, so canceling the reader fails it too.
           await reader.cancel(err).catch(() => {});
           throw err;
         }
