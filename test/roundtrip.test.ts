@@ -20,6 +20,7 @@ import {
   rows,
   sandbox,
   tableKey,
+  faultsOnce,
   useSeededSandbox,
 } from "./helpers.js";
 
@@ -96,17 +97,25 @@ test("a dump restored into a scratch database matches the source, row for row", 
 // 9.6 MB in six rows, over one 8 MiB part. Few large rows rather than many small ones,
 // because Miniflare on Windows writes many rows slowly (1200 rows took a minute).
 test(
-  "a large append-only table is paged and streamed as a multipart object, and restores whole",
+  "a large append-only table is paged and streamed as a multipart object, and restores whole, though each R2 call fails once with an internal error",
   { timeout: 180_000 },
   async () => {
     await exec(src, ["CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, detail TEXT)"]);
     const detail = "x".repeat(1_600_000);
     for (let i = 0; i < 6; i++)
       await src.prepare("INSERT INTO audit (detail) VALUES (?1)").bind(detail).run();
-    const dumped = await dumpDatabase(src, bucket, {
+    const refused = new Set<string>();
+    const dumped = await dumpDatabase(src, faultsOnce(bucket, refused), {
       now: NOW,
       paged: { audit: { idColumn: "id", pageRows: 2 } },
     });
+    expect([...refused].sort()).toEqual([
+      "complete",
+      "createMultipartUpload",
+      "get",
+      "put",
+      "uploadPart",
+    ]);
     expect(dumped.tables.find((t) => t.name === "audit")?.rows).toBe(6);
     const restored = await restoreDump(dst, bucket, dumped.prefix, { batchRows: 1 });
     expect(restored.tables.find((t) => t.name === "audit")?.rows).toBe(6);

@@ -21,32 +21,35 @@ function isR2Error(err: unknown, code: number, text: string): boolean {
 // 10069: a delete or overwrite of an object a bucket lock rule still holds.
 export const isLockRefusal = (err: unknown) => isR2Error(err, 10069, "ObjectLockedByBucketPolicy");
 
-// 10058: an object written again too fast, about one write a second per key. Two overlapping runs write the
-// same pointer and progress objects, so a refused write is tried again after a pause.
-// 10001: R2's own internal error, whose message asks for the request to be tried again. One failed a whole
-// nightly backup (foxhound, 2026-12-22); a put of the same bytes is safe to send again.
-const isRetryableRefusal = (err: unknown) =>
+// 10058: an object written again too fast, about one write a second per key (two overlapping runs write the
+// same pointer and progress objects). 10001 and 10043: R2's own internal error and unavailability, whose
+// documented answer is to retry.
+const isPassingRefusal = (err: unknown) =>
   isR2Error(err, 10058, "Reduce your concurrent request rate") ||
-  isR2Error(err, 10001, "We encountered an internal error");
-const RATE_RETRIES = 4;
-const RATE_PAUSE_MS = 500;
+  isR2Error(err, 10001, "We encountered an internal error") ||
+  isR2Error(err, 10043, "ServiceUnavailable");
+const RETRIES = 4;
+const RETRY_PAUSE_MS = 500;
 
-/** Writes a small object, again after a pause (doubling each time) while R2 refuses it for its write rate or with its internal error. Answers what the put answered: null when an onlyIf did not hold. */
-export async function putSmall<O>(
+/** Runs an R2 call, again after a pause (doubling each time) while R2 refuses it for a reason that passes. The call must be safe to repeat. */
+export async function retried<T>(call: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      if (attempt >= RETRIES || !isPassingRefusal(err)) throw err;
+      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS * 2 ** attempt));
+    }
+  }
+}
+
+/** Writes a small object. Answers what the put answered: null when an onlyIf did not hold. */
+export const putSmall = <O>(
   bucket: { put(key: string, value: string | Uint8Array, options?: O): Promise<unknown> },
   key: string,
   value: string | Uint8Array,
   options?: O,
-): Promise<unknown> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await bucket.put(key, value, options);
-    } catch (err) {
-      if (attempt >= RATE_RETRIES || !isRetryableRefusal(err)) throw err;
-      await new Promise((resolve) => setTimeout(resolve, RATE_PAUSE_MS * 2 ** attempt));
-    }
-  }
-}
+): Promise<unknown> => retried(() => bucket.put(key, value, options));
 
 /**
  * Writes one object and returns its checksum. An object of one chunk is also sent with its SHA-256, which R2
@@ -88,8 +91,8 @@ export async function putJsonStreamed(
   const flush = async () => {
     const bytes = part.slice(0, filled);
     digests.push(await chunkDigest(bytes));
-    upload ??= await bucket.createMultipartUpload(key, type);
-    parts.push(await upload.uploadPart(parts.length + 1, bytes));
+    const to = (upload ??= await retried(() => bucket.createMultipartUpload(key, type)));
+    parts.push(await retried(() => to.uploadPart(parts.length + 1, bytes)));
     part = new Uint8Array(MULTIPART_PART_BYTES);
     filled = 0;
   };
@@ -140,10 +143,10 @@ export async function putJsonStreamed(
       await gzWriter.close();
       await pump;
     }
-    if (!upload)
-      return { rows, checksum: await putChecked(bucket, key, part.slice(0, filled), type) };
+    const to = upload;
+    if (!to) return { rows, checksum: await putChecked(bucket, key, part.slice(0, filled), type) };
     if (filled > 0) await flush();
-    await upload.complete(parts);
+    await retried(() => to.complete(parts));
     return { rows, checksum: await combineDigests(digests) };
   } catch (err) {
     await gzWriter?.abort(err).catch(() => {});
@@ -163,7 +166,7 @@ export async function* listPages<P extends { truncated: boolean; cursor?: string
 ): AsyncGenerator<P> {
   let cursor: string | undefined;
   do {
-    const page = await list(cursor);
+    const page = await retried(() => list(cursor));
     yield page;
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
@@ -178,6 +181,6 @@ export async function listAllKeys(bucket: R2Like, prefix: string): Promise<strin
 
 export async function deleteInChunks(bucket: R2Like, keys: string[]): Promise<number> {
   for (let i = 0; i < keys.length; i += R2_DELETE_MAX)
-    await bucket.delete(keys.slice(i, i + R2_DELETE_MAX));
+    await retried(() => bucket.delete(keys.slice(i, i + R2_DELETE_MAX)));
   return keys.length;
 }

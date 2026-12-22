@@ -138,7 +138,7 @@ export async function pruneDumps(
   for (const r of stale) {
     const marker = `${prefix}${r.id}/${COMPLETE_MARKER}`;
     try {
-      if (r.complete) await bucket.delete(marker);
+      if (r.complete) await deleteInChunks(bucket, [marker]);
       await deleteInChunks(
         bucket,
         r.keys.filter((k) => k !== marker),

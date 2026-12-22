@@ -1,4 +1,4 @@
-import { JSON_TYPE, isLockRefusal, listPages, putSmall } from "./r2.js";
+import { JSON_TYPE, isLockRefusal, listPages, putSmall, retried } from "./r2.js";
 import { DAY_MS, stampHealth, type BackupHealth } from "./runs.js";
 import type { R2FilesLike, R2ObjectLike } from "./types.js";
 
@@ -122,7 +122,7 @@ export const ownKeys = (base: string) =>
   new Set([`${base}${FILES_PROGRESS}`, `${base}${FILES_COMPLETE}`]);
 
 async function readProgress(backup: R2FilesLike, key: string): Promise<Progress | null> {
-  const obj = await backup.get(key);
+  const obj = await retried(() => backup.get(key));
   return obj ? (JSON.parse(await obj.text()) as Progress) : null;
 }
 
@@ -189,7 +189,7 @@ export async function backupFiles(
   const locking = async (work: () => Promise<unknown>): Promise<boolean> => {
     worked++;
     try {
-      await work();
+      await retried(work);
       return true;
     } catch (err) {
       if (!isLockRefusal(err)) throw err;
@@ -232,17 +232,19 @@ export async function backupFiles(
         counts.skipped++;
       } else {
         // Read again rather than trusting the listing: what is copied is what get returns.
-        const obj = await source.get(key);
-        if (!obj) counts.gone++;
-        else if (
-          await locking(() =>
-            backup.put(`${base}${key}`, obj.body, {
+        // A body can be read once, so a retried copy gets the object again.
+        let gone = false;
+        const written = await locking(async () => {
+          const obj = await source.get(key);
+          gone = !obj;
+          if (obj)
+            await backup.put(`${base}${key}`, obj.body, {
               httpMetadata: obj.httpMetadata,
               customMetadata: { ...obj.customMetadata, [SOURCE_ETAG]: obj.etag },
-            }),
-          )
-        )
-          counts.copied++;
+            });
+        });
+        if (gone) counts.gone++;
+        else if (written) counts.copied++;
       }
       s = await sources.next();
       if (order === 0) await nextCopy();
