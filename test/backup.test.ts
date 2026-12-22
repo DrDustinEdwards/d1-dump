@@ -35,18 +35,17 @@ async function hasMarker(runId: string): Promise<boolean> {
   return (await bucket.get(`backups/json/${runId}/${COMPLETE_MARKER}`)) !== null;
 }
 
-test("a dump that passes every check is marked complete and pruned, though R2 refuses the pointer write once for its rate and once with an internal error", async () => {
+test("a dump that passes every check is marked complete and pruned, though R2 refuses the pointer write once for each reason that passes", async () => {
   let refused = 0;
+  const refusals = [
+    "Reduce your concurrent request rate for the same object. (10058)",
+    "We encountered an internal error. Please try again. (10001)",
+    "Service temporarily unavailable. (10043)",
+  ];
   const limited = {
     put: async (key: string, value: string | Uint8Array, options?: object) => {
-      if (key.endsWith("_latest.json") && refused < 2) {
-        refused++;
-        throw new Error(
-          refused === 1
-            ? "put: Reduce your concurrent request rate for the same object. (10058)"
-            : "put: We encountered an internal error. Please try again. (10001)",
-        );
-      }
+      if (key.endsWith("_latest.json") && refused < refusals.length)
+        throw new Error(`put: ${refusals[refused++]}`);
       return bucket.put(key, value, options);
     },
     get: (key: string) => bucket.get(key),
@@ -60,7 +59,7 @@ test("a dump that passes every check is marked complete and pruned, though R2 re
     exclude: ["settings"],
     required: ["posts", "comments"],
   });
-  expect(refused).toBe(2);
+  expect(refused).toBe(3);
   expect(await hasMarker(dump.run_id)).toBe(true);
   expect((await latestDump(bucket))?.run_id).toBe(dump.run_id);
   expect(pruned).toEqual({ kept: 1, pruned: 0, locked: 0 });
@@ -241,12 +240,17 @@ test("a prefix backs up only the keys under it and leaves other copies alone, th
   await media.put("reader/book/ch1.xhtml", "derived");
   await backup.put("files/part/reader/old.xhtml", "an earlier copy");
 
-  const from = faultsOnce(bytesOut(media as unknown as R2FilesLike), new Set());
-  const run = await backupFiles(from, faultsOnce(backup, new Set()), {
+  const [read, written] = [new Set<string>(), new Set<string>()];
+  const from = faultsOnce(bytesOut(media as unknown as R2FilesLike), read);
+  const run = await backupFiles(from, faultsOnce(backup, written), {
     name: "part",
     prefix: "journal/",
     now: NOW,
   });
+  expect([[...read].sort(), [...written].sort()]).toEqual([
+    ["get", "list"],
+    ["get", "list", "put"],
+  ]);
   expect([run.complete, run.counts.objects, run.counts.copied, run.counts.kept_deleted]).toEqual([
     true,
     1,

@@ -1,5 +1,5 @@
 import { COMPLETE_MARKER, DEFAULT_PREFIX } from "./dump.js";
-import { deleteInChunks, isLockRefusal, retried } from "./r2.js";
+import { deleteInChunks, isLockRefusal } from "./r2.js";
 import { DAY_MS, dayOf, mondayOf, newestFirst, runsOf } from "./runs.js";
 import type { R2Like } from "./types.js";
 
@@ -138,7 +138,7 @@ export async function pruneDumps(
   for (const r of stale) {
     const marker = `${prefix}${r.id}/${COMPLETE_MARKER}`;
     try {
-      if (r.complete) await retried(() => bucket.delete(marker));
+      if (r.complete) await deleteInChunks(bucket, [marker]);
       await deleteInChunks(
         bucket,
         r.keys.filter((k) => k !== marker),

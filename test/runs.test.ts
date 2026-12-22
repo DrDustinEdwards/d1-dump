@@ -10,7 +10,7 @@ import {
   writeCompleteMarker,
   type R2Like,
 } from "../src/index.js";
-import { sandbox } from "./helpers.js";
+import { faultsOnce, sandbox } from "./helpers.js";
 
 let bucket: R2Like;
 let dispose: () => Promise<void>;
@@ -262,11 +262,15 @@ test("graduated prune crosses a year boundary: December's copy and the week of N
   expect(left).toHaveLength(24);
 });
 
-test("graduated prune never removes the newest complete run, even when it is old, and ages out old incomplete runs only", async () => {
+test("graduated prune never removes the newest complete run, even when it is old, and ages out old incomplete runs only, though R2 refuses a listing and a delete once", async () => {
   await run("2026-01-05T09:00:00.000Z", true);
   await run("2026-01-04T09:00:00.000Z", false);
   await run("2026-09-26T09:00:00.000Z", false);
-  const result = await pruneDumps(bucket, { now: new Date("2026-09-27T12:00:00.000Z") });
+  const refused = new Set<string>();
+  const result = await pruneDumps(faultsOnce(bucket, refused), {
+    now: new Date("2026-09-27T12:00:00.000Z"),
+  });
+  expect([...refused]).toEqual(["list", "delete"]);
   // The only complete run is nine months old and is kept; the old incomplete run is not
   // in any window and goes; the incomplete run from yesterday is inside the daily window.
   expect(days(await runIds())).toEqual(["2026-01-05", "2026-09-26"]);

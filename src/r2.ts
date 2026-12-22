@@ -22,10 +22,12 @@ function isR2Error(err: unknown, code: number, text: string): boolean {
 export const isLockRefusal = (err: unknown) => isR2Error(err, 10069, "ObjectLockedByBucketPolicy");
 
 // 10058: an object written again too fast, about one write a second per key (two overlapping runs write the
-// same pointer and progress objects). 10001: R2's own internal error, whose documented answer is to retry.
+// same pointer and progress objects). 10001 and 10043: R2's own internal error and unavailability, whose
+// documented answer is to retry.
 const isPassingRefusal = (err: unknown) =>
   isR2Error(err, 10058, "Reduce your concurrent request rate") ||
-  isR2Error(err, 10001, "We encountered an internal error");
+  isR2Error(err, 10001, "We encountered an internal error") ||
+  isR2Error(err, 10043, "ServiceUnavailable");
 const RETRIES = 4;
 const RETRY_PAUSE_MS = 500;
 

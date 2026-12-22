@@ -422,7 +422,7 @@ export async function writeCompleteMarker(bucket: R2Like, result: DumpResult): P
 }
 
 export async function pointedRun(bucket: R2Like, key: string): Promise<string | null> {
-  const obj = await retried(() => bucket.get(key));
+  const obj = await bucket.get(key);
   if (!obj) return null;
   try {
     const id = (JSON.parse(await obj.text()) as Partial<LatestPointer>).run_id;
