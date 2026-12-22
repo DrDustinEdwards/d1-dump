@@ -16,7 +16,7 @@ import {
   type R2FilesLike,
   type R2Like,
 } from "../src/index.js";
-import { SITE_ROWS, SITE_SCHEMA, bytesSource, exec, sandbox } from "./helpers.js";
+import { SITE_ROWS, SITE_SCHEMA, bytesSource, exec, faultsOnce, sandbox } from "./helpers.js";
 
 let src: D1Like;
 let bucket: R2Like;
@@ -235,13 +235,14 @@ function bytesOut(r2: R2FilesLike): R2FilesLike {
   };
 }
 
-test("a prefix backs up only the keys under it and leaves other copies alone", async () => {
+test("a prefix backs up only the keys under it and leaves other copies alone, though each R2 call fails once with an internal error", async () => {
   const backup = bucket as unknown as R2FilesLike;
   await media.put("journal/2026/11/a.jpg", "picture");
   await media.put("reader/book/ch1.xhtml", "derived");
   await backup.put("files/part/reader/old.xhtml", "an earlier copy");
 
-  const run = await backupFiles(bytesOut(media as unknown as R2FilesLike), backup, {
+  const from = faultsOnce(bytesOut(media as unknown as R2FilesLike), new Set());
+  const run = await backupFiles(from, faultsOnce(backup, new Set()), {
     name: "part",
     prefix: "journal/",
     now: NOW,

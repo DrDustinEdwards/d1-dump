@@ -1,5 +1,5 @@
 import { GZIP_TYPE, gzipText } from "./gzip.js";
-import { JSON_TYPE, putChecked, putJsonStreamed, putSmall } from "./r2.js";
+import { JSON_TYPE, putChecked, putJsonStreamed, putSmall, retried } from "./r2.js";
 import { dumpableTables, quoteIdent, readPlan, type FtsTable, type SchemaEntry } from "./schema.js";
 import type { D1Like, R2Like } from "./types.js";
 
@@ -422,7 +422,7 @@ export async function writeCompleteMarker(bucket: R2Like, result: DumpResult): P
 }
 
 export async function pointedRun(bucket: R2Like, key: string): Promise<string | null> {
-  const obj = await bucket.get(key);
+  const obj = await retried(() => bucket.get(key));
   if (!obj) return null;
   try {
     const id = (JSON.parse(await obj.text()) as Partial<LatestPointer>).run_id;
@@ -441,7 +441,7 @@ async function advancePointer(bucket: R2Like, result: DumpResult): Promise<void>
   const key = latestPointerKey(base);
   const pointer: LatestPointer = { run_id: result.run_id, exported_at: result.exported_at };
   for (let attempt = 0; attempt < 8; attempt++) {
-    const obj = await bucket.get(key);
+    const obj = await retried(() => bucket.get(key));
     let named: string | null = null;
     if (obj) {
       try {

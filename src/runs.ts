@@ -5,7 +5,7 @@ import {
   pointedRun,
   type CompleteMarker,
 } from "./dump.js";
-import { listAllKeys, listPages } from "./r2.js";
+import { listAllKeys, listPages, retried } from "./r2.js";
 import type { R2Like } from "./types.js";
 
 // A daily dump plus a 2 hour grace, as Capsid's /health uses.
@@ -59,7 +59,7 @@ async function runIdsOf(bucket: R2Like, prefix: string): Promise<string[] | null
 }
 
 async function completeRun(bucket: R2Like, prefix: string, id: string): Promise<LatestDump | null> {
-  const marker = await bucket.get(`${prefix}${id}/${COMPLETE_MARKER}`);
+  const marker = await retried(() => bucket.get(`${prefix}${id}/${COMPLETE_MARKER}`));
   if (!marker) return null;
   const { exported_at } = JSON.parse(await marker.text()) as CompleteMarker;
   return { run_id: id, prefix: `${prefix}${id}/`, exported_at };

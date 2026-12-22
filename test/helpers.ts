@@ -152,3 +152,23 @@ export async function rewriteTable(
   marker.checksums[key] = await checksumOf(new TextEncoder().encode(body));
   await bucket.put(markerKey, JSON.stringify(marker));
 }
+
+/** The bucket with the first call to each method, and to each method of an upload it opens, refused as R2 refuses on an internal error. `refused` collects their names. */
+export function faultsOnce<B extends object>(bucket: B, refused: Set<string>): B {
+  return new Proxy(bucket, {
+    get(target, name) {
+      const method: unknown = Reflect.get(target, name);
+      if (typeof method !== "function" || name === "abort") return method;
+      return async (...args: unknown[]) => {
+        if (!refused.has(String(name))) {
+          refused.add(String(name));
+          throw new Error(
+            `${String(name)}: We encountered an internal error. Please try again. (10001)`,
+          );
+        }
+        const answer: unknown = await method.apply(target, args);
+        return name === "createMultipartUpload" ? faultsOnce(answer as object, refused) : answer;
+      };
+    },
+  });
+}
