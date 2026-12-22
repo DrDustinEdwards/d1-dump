@@ -35,13 +35,17 @@ async function hasMarker(runId: string): Promise<boolean> {
   return (await bucket.get(`backups/json/${runId}/${COMPLETE_MARKER}`)) !== null;
 }
 
-test("a dump that passes every check is marked complete and pruned, though R2 refuses the pointer write twice for its rate", async () => {
+test("a dump that passes every check is marked complete and pruned, though R2 refuses the pointer write once for its rate and once with an internal error", async () => {
   let refused = 0;
   const limited = {
     put: async (key: string, value: string | Uint8Array, options?: object) => {
       if (key.endsWith("_latest.json") && refused < 2) {
         refused++;
-        throw new Error("put: Reduce your concurrent request rate for the same object. (10058)");
+        throw new Error(
+          refused === 1
+            ? "put: Reduce your concurrent request rate for the same object. (10058)"
+            : "put: We encountered an internal error. Please try again. (10001)",
+        );
       }
       return bucket.put(key, value, options);
     },

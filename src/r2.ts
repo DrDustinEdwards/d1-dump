@@ -23,12 +23,15 @@ export const isLockRefusal = (err: unknown) => isR2Error(err, 10069, "ObjectLock
 
 // 10058: an object written again too fast, about one write a second per key. Two overlapping runs write the
 // same pointer and progress objects, so a refused write is tried again after a pause.
-const isRateRefusal = (err: unknown) =>
-  isR2Error(err, 10058, "Reduce your concurrent request rate");
+// 10001: R2's own internal error, whose message asks for the request to be tried again. One failed a whole
+// nightly backup (foxhound, 2026-12-22); a put of the same bytes is safe to send again.
+const isRetryableRefusal = (err: unknown) =>
+  isR2Error(err, 10058, "Reduce your concurrent request rate") ||
+  isR2Error(err, 10001, "We encountered an internal error");
 const RATE_RETRIES = 4;
 const RATE_PAUSE_MS = 500;
 
-/** Writes a small object, again after a pause (doubling each time) while R2 refuses it for its write rate. Answers what the put answered: null when an onlyIf did not hold. */
+/** Writes a small object, again after a pause (doubling each time) while R2 refuses it for its write rate or with its internal error. Answers what the put answered: null when an onlyIf did not hold. */
 export async function putSmall<O>(
   bucket: { put(key: string, value: string | Uint8Array, options?: O): Promise<unknown> },
   key: string,
@@ -39,7 +42,7 @@ export async function putSmall<O>(
     try {
       return await bucket.put(key, value, options);
     } catch (err) {
-      if (attempt >= RATE_RETRIES || !isRateRefusal(err)) throw err;
+      if (attempt >= RATE_RETRIES || !isRetryableRefusal(err)) throw err;
       await new Promise((resolve) => setTimeout(resolve, RATE_PAUSE_MS * 2 ** attempt));
     }
   }
