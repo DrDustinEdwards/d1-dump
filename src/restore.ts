@@ -121,12 +121,34 @@ async function createEntry(db: D1Like, e: SchemaEntry): Promise<void> {
   await db.prepare(e.sql).run();
 }
 
+// Throws when a restored row links to a row that is not there. One query per table that has a
+// foreign key, so a large database is not checked in one long query.
+async function checkLinks(db: D1Like, schema: SchemaEntry[]): Promise<void> {
+  const broken = new Map<string, number>();
+  let total = 0;
+  for (const e of schema) {
+    if (e.type !== "table" || !/\bREFERENCES\b/i.test(e.sql)) continue;
+    const { results } = await db
+      .prepare(`PRAGMA foreign_key_check(${quoteIdent(e.name)})`)
+      .all<{ table: string; parent: string }>();
+    total += results.length;
+    for (const { table, parent } of results) {
+      const link = `${table} to ${parent}`;
+      broken.set(link, (broken.get(link) ?? 0) + 1);
+    }
+  }
+  if (total > 0)
+    throw new Error(
+      `d1-dump: ${total} rows link to a row the dump does not hold (${[...broken].map(([link, n]) => `${link}: ${n}`).join(", ")})`,
+    );
+}
+
 // Rebuilds one complete dump into `db`, which must be empty: it throws before writing when `db`
 // already has a table, and a restore that fails leaves tables behind, so discard that database. Tables and FTS5 tables
 // first, then the rows (parents before children), then each external FTS5 index is
 // rebuilt, then indexes, triggers and views, so no trigger fires on restored rows.
 // Every table's count is checked against the marker, and so is every object's checksum when the marker has
-// them; a mismatch throws.
+// them; a mismatch throws, and so does a foreign key whose parent row is missing once every row is in.
 export async function restoreDump(
   db: D1Like,
   bucket: R2Like,
@@ -180,7 +202,13 @@ export async function restoreDump(
       let bytes = 0;
       const flush = async () => {
         if (statements.length === 0) return;
-        await db.batch([db.prepare("PRAGMA defer_foreign_keys = ON"), ...statements]);
+        // OFF before the commit drops the batch's open links (D1 docs, "Define foreign keys"), so a row may go in
+        // before the one it links to, in this table or another. checkLinks looks at every link at the end.
+        await db.batch([
+          db.prepare("PRAGMA defer_foreign_keys = ON"),
+          ...statements,
+          db.prepare("PRAGMA defer_foreign_keys = OFF"),
+        ]);
         statements = [];
         bytes = 0;
       };
@@ -214,5 +242,6 @@ export async function restoreDump(
   for (const type of ["index", "trigger", "view"] as const) {
     for (const e of schema.filter((s) => s.type === type)) await createEntry(db, e);
   }
+  await checkLinks(db, schema);
   return { tables: restored, rebuilt, empty };
 }
