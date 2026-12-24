@@ -30,7 +30,7 @@
   },
   "devDependencies": {
     "@changesets/cli": "3.2.0",
-    "@dustinedwards/devkit": "github:DrDustinEdwards/devkit#v1.0.4",
+    "@dustinedwards/devkit": "github:DrDustinEdwards/devkit#v1.0.5",
     "@types/node": "26.6.12",
     "@vitest/coverage-v8": "5.1.2",
     "miniflare": "5.20261216.0",

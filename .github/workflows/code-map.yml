@@ -26,7 +26,7 @@ jobs:
     # A called workflow holds no more than this job grants: the write lets it push code-map.json to the code-map branch.
     permissions:
       contents: write
-    uses: DrDustinEdwards/devkit/.github/workflows/code-map.yml@7eec4763da6186efa81cb8ae3a2a7505383c46e1 # v1.0.4
+    uses: DrDustinEdwards/devkit/.github/workflows/code-map.yml@b064e901b338aaf71ac16dcda380b73e47a12120 # v1.0.5
     with:
       coverage-command: npx vitest run --coverage.enabled --coverage.provider=v8 --coverage.reporter=json --coverage.include=src/**
       mutation-command: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 4 * * 1') && 'npm i --no-save @stryker-mutator/core@9.6.1 @stryker-mutator/vitest-runner@9.6.1 && npm i --no-save --no-audit --no-fund --ignore-scripts --prefix "$RUNNER_TEMP/ts5" typescript@5.9.3 && mkdir -p node_modules/@stryker-mutator/core/node_modules && cp -r "$RUNNER_TEMP/ts5/node_modules/typescript" node_modules/@stryker-mutator/core/node_modules/ && for c in drill dump restore runs rest; do STRYKER_CHUNK=$c npx stryker run; done' || '' }}
