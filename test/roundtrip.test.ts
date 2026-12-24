@@ -11,6 +11,7 @@ import {
   type D1Statement,
   type R2Like,
 } from "../src/index.js";
+import { sqliteScratch } from "../src/node.js";
 import {
   exec,
   NOW,
@@ -483,3 +484,85 @@ test("a table edited and pruned while it is dumped still dumps and restores", as
   expect(got.map((r) => r.id)).toEqual([1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12]);
   expect(got.find((r) => r.id === 9)?.v).toBe("new");
 });
+
+// Each cycle spans more than one batch: Foxing's clubs and club_polls (nullable, added by ALTER TABLE), three tables whose
+// links are NOT NULL and declared deferred, so no row can go in without its link, and a table that names its own later rows.
+const CYCLES = [
+  "CREATE TABLE clubs (id TEXT PRIMARY KEY, name TEXT)",
+  "CREATE TABLE club_polls (id TEXT PRIMARY KEY, club_id TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE)",
+  "ALTER TABLE clubs ADD from_poll_id TEXT REFERENCES club_polls(id) ON DELETE SET NULL",
+  "CREATE TABLE club_notes (id INTEGER PRIMARY KEY, club_id TEXT NOT NULL REFERENCES clubs(id))",
+  "CREATE TABLE ring_a (id INTEGER PRIMARY KEY, b INTEGER NOT NULL REFERENCES ring_b(id) DEFERRABLE INITIALLY DEFERRED)",
+  "CREATE TABLE ring_b (id INTEGER PRIMARY KEY, c INTEGER NOT NULL REFERENCES ring_c(id) DEFERRABLE INITIALLY DEFERRED)",
+  "CREATE TABLE ring_c (id INTEGER PRIMARY KEY, a INTEGER NOT NULL REFERENCES ring_a(id) DEFERRABLE INITIALLY DEFERRED)",
+  "CREATE TABLE chain (id INTEGER PRIMARY KEY, next_id INTEGER REFERENCES chain(id))",
+];
+const CYCLE_TABLES = ["clubs", "club_polls", "club_notes", "ring_a", "ring_b", "ring_c", "chain"];
+
+async function seedCycles(db: D1Like): Promise<void> {
+  await exec(db, CYCLES);
+  const ids = [1, 2, 3, 4, 5];
+  await db.batch(
+    [
+      "PRAGMA defer_foreign_keys = ON",
+      ...ids.flatMap((i) => [
+        `INSERT INTO clubs VALUES ('c${i}', 'club ${i}', 'p${6 - i}')`,
+        `INSERT INTO club_polls VALUES ('p${i}', 'c${i}')`,
+        `INSERT INTO club_notes VALUES (${i}, 'c${i}')`,
+        `INSERT INTO ring_a VALUES (${i}, ${6 - i})`,
+        `INSERT INTO ring_b VALUES (${i}, ${i})`,
+        `INSERT INTO ring_c VALUES (${i}, ${i})`,
+        `INSERT INTO chain VALUES (${i}, ${i < 5 ? i + 1 : 1})`,
+      ]),
+    ].map((sql) => db.prepare(sql)),
+  );
+}
+
+const TARGETS: Array<[string, () => Promise<{ db: D1Like; delete(): Promise<void> }>]> = [
+  ["D1", async () => ({ db: dst, delete: async () => {} })],
+  ["the drill's SQLite file", () => sqliteScratch()("restore-drill-cycles")],
+];
+
+test.each(TARGETS)(
+  "tables that reference each other restore into %s, and links are enforced afterwards",
+  async (_name, target) => {
+    await seedCycles(src);
+    const dumped = await dumpDatabase(src, bucket, { now: NOW });
+    const scratch = await target();
+    try {
+      await restoreDump(scratch.db, bucket, dumped.prefix, { batchRows: 2 });
+      for (const table of CYCLE_TABLES)
+        expect(await rows(scratch.db, `SELECT * FROM ${table} ORDER BY id`)).toEqual(
+          await rows(src, `SELECT * FROM ${table} ORDER BY id`),
+        );
+      await expect(
+        exec(scratch.db, ["INSERT INTO club_notes VALUES (99, 'nobody')"]),
+      ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+    } finally {
+      await scratch.delete();
+    }
+  },
+);
+
+test.each(TARGETS)(
+  "a dump whose row links to a missing one is refused by %s, naming the tables",
+  async (_name, target) => {
+    await seedCycles(src);
+    const dumped = await dumpDatabase(src, bucket, { now: NOW });
+    await rewriteTable(bucket, dumped, tableKey(dumped, "clubs"), (file) => {
+      file.rows[0].from_poll_id = "gone";
+      file.rows[1].from_poll_id = "gone too";
+    });
+    await rewriteTable(bucket, dumped, tableKey(dumped, "ring_c"), (file) => {
+      file.rows[0].a = 77;
+    });
+    const scratch = await target();
+    try {
+      await expect(restoreDump(scratch.db, bucket, dumped.prefix)).rejects.toThrow(
+        /3 rows link to a row the dump does not hold \((?=.*clubs to club_polls: 2)(?=.*ring_c to ring_a: 1)/,
+      );
+    } finally {
+      await scratch.delete();
+    }
+  },
+);

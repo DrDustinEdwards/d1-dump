@@ -63,9 +63,9 @@ function ftsMode(sql: string): { mode: FtsMode; content?: string } {
   return content === "" ? { mode: "contentless" } : { mode: "external", content };
 }
 
-// Parents first, by the REFERENCES clauses in each CREATE TABLE, so a restore inserting
-// one table per batch never inserts a child before its parent. A cycle keeps the
-// schema's own order for the tables in it.
+// Parents first, by the REFERENCES clauses in each CREATE TABLE, so a restore mostly
+// inserts a parent before its children. A cycle keeps the schema's own order for the tables
+// in it: the restore checks links once every row is in, so no order is needed for it to work.
 function parentsFirst(tables: SchemaEntry[]): string[] {
   const names = new Set(tables.map((t) => t.name));
   const deps = new Map<string, Set<string>>();
