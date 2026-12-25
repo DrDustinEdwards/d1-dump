@@ -12,7 +12,7 @@ import { restoreFiles } from "./restore-files.js";
 import { directoryBucket, fromWeb, pathInside, saveUnder, walkKeys } from "./node-bucket.js";
 import { sqliteScratch } from "./node-sqlite.js";
 import { listAllKeys } from "./r2.js";
-import { backupHealth, DEFAULT_STALE_HOURS, latestDump, rotatedDump } from "./runs.js";
+import { latestDump, rotatedDump } from "./runs.js";
 import type { R2FilesLike, R2ObjectLike } from "./types.js";
 
 // The drill's Node side, in three files: the directory bucket (node-bucket.ts), the SQLite scratch database
@@ -91,9 +91,10 @@ export interface BucketDrillOptions {
   fetchImpl?: typeof fetch;
 }
 
-// The weekly drill in one call: this week's run of the rotation (rotatedDump, or the newest with `newest`) downloaded
-// over the R2 REST API into a temporary directory, drilled, and removed. code is 0 passed, 1 a check failed, 3 could
-// not run; the first line says which. The token is sent only as the Authorization header and is never in a line.
+// The weekly drill in one call: the newest complete run and, unless `newest`, this week's older run of the rotation
+// (rotatedDump), each downloaded over the R2 REST API into a temporary directory, drilled, and removed. Only the newest
+// is held to maxAgeHours. code is 0 passed, 1 a check failed, 3 could not run; the first line says which. The token is
+// sent only as the Authorization header and is never in a line.
 export async function drillFromBucket(
   options: BucketDrillOptions,
 ): Promise<{ code: 0 | 1 | 3; lines: string[] }> {
@@ -109,53 +110,49 @@ export async function drillFromBucket(
     return cannot(
       "--bucket needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in the environment",
     );
-  const root = mkdtempSync(join(tmpdir(), "d1-dump-bucket-"));
+  const bucket = cloudflareBucket(accountId, apiToken, options.bucket, options.fetchImpl);
+  const drill = async (pick: typeof latestDump, maxAgeHours: number | null | undefined) => {
+    const root = mkdtempSync(join(tmpdir(), "d1-dump-bucket-"));
+    try {
+      const downloaded = await downloadLatestRun(bucket, root, options.prefix, pick);
+      const result = await runRestoreDrill(directoryBucket(root), {
+        createScratch:
+          backend === "d1"
+            ? cloudflareScratch(accountId, apiToken, options.fetchImpl)
+            : sqliteScratch(),
+        prefix: downloaded?.prefix,
+        maxAgeHours,
+        now: options.now,
+      });
+      const [first, ...checks] = drillLines(result, backend);
+      return {
+        ok: result.ok,
+        lines: [
+          first,
+          `downloaded ${downloaded ? `${downloaded.objects} objects of ${downloaded.prefix}` : "nothing: no complete run"} from ${options.bucket}`,
+          ...checks,
+        ],
+      };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
   try {
-    const bucket = cloudflareBucket(accountId, apiToken, options.bucket, options.fetchImpl);
-    const rotate = !options.newest;
-    const downloaded = await downloadLatestRun(
-      bucket,
-      root,
-      options.prefix,
-      rotate ? (b, o) => rotatedDump(b, { ...o, now: options.now }) : latestDump,
-    );
-    const newest = rotate ? await latestDump(bucket, { prefix: options.prefix }) : null;
-    const rotated = rotate && newest !== null && downloaded?.prefix !== newest.prefix;
-    const result = await runRestoreDrill(directoryBucket(root), {
-      createScratch:
-        backend === "d1"
-          ? cloudflareScratch(accountId, apiToken, options.fetchImpl)
-          : sqliteScratch(),
-      prefix: downloaded?.prefix,
-      maxAgeHours: rotated ? null : options.maxAgeHours,
-    });
-    const [, ...checks] = drillLines(result, backend);
-    const maxAge = options.maxAgeHours === undefined ? DEFAULT_STALE_HOURS : options.maxAgeHours;
-    const stale =
-      rotated && maxAge !== null
-        ? (
-            await backupHealth(bucket, {
-              prefix: options.prefix,
-              now: options.now,
-              staleHours: maxAge,
-            })
-          ).warning
-        : undefined;
-    if (rotated && maxAge !== null)
-      checks.push(`  ${stale ? "FAIL" : "ok  "} newest: ${stale ?? `${newest.prefix} is fresh`}`);
-    const ok = result.ok && !stale;
+    const newest = await drill(latestDump, options.maxAgeHours);
+    const older = options.newest
+      ? null
+      : await rotatedDump(bucket, { prefix: options.prefix, now: options.now });
+    if (!older) return { code: newest.ok ? 0 : 1, lines: newest.lines };
+    const turn = await drill(async () => older, null);
+    const rotation = turn.lines.map((line, i) => (i === 0 ? `${line} [rotation]` : line));
+    // The first line is the verdict: a failed drill leads.
     return {
-      code: ok ? 0 : 1,
-      lines: [
-        `restore drill ${ok ? "PASSED" : "FAILED"}: ${result.run ?? "no dump"} into ${result.scratch} (${backend})${rotated ? " [rotation]" : ""}`,
-        `downloaded ${downloaded ? `${downloaded.objects} objects of ${downloaded.prefix}` : "nothing: no complete run"} from ${options.bucket}`,
-        ...checks,
-      ],
+      code: newest.ok && turn.ok ? 0 : 1,
+      lines:
+        newest.ok && !turn.ok ? [...rotation, ...newest.lines] : [...newest.lines, ...rotation],
     };
   } catch (err) {
     return cannot(err instanceof Error ? err.message : String(err));
-  } finally {
-    rmSync(root, { recursive: true, force: true });
   }
 }
 

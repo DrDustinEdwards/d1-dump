@@ -12,7 +12,7 @@ import {
 
 const USAGE = `usage: d1-dump drill --dir <downloaded dump root> [--backend sqlite|d1] [--prefix <backups/json/run id/>] [--max-age-hours <n|off>]
        d1-dump drill --bucket <bucket name> [--prefix <backups/json/>] [--backend sqlite|d1] [--max-age-hours <n|off>] [--newest]
-  --bucket downloads this week's run of the rotation (the newest, then the older weekly and monthly runs in turn; --newest pins the newest) through the R2 REST API with CLOUDFLARE_ACCOUNT_ID and
+  --bucket downloads the newest run and one older run of the rotation (the older weekly and monthly runs in turn; --newest drills the newest only) through the R2 REST API with CLOUDFLARE_ACCOUNT_ID and
           CLOUDFLARE_API_TOKEN (R2 read), then drills it; exits 0 passed, 1 a check failed, 3 could not run
   sqlite  restores into a local SQLite file and needs no credential (the default when no Cloudflare credentials are set)
   d1      restores into a scratch D1 database over the REST API; needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN
