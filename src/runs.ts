@@ -97,18 +97,22 @@ export function rotationIds(ids: string[]): string[] {
   });
 }
 
-// This week's complete run of the rotation, one candidate per week (the next when it is incomplete).
+// This week's older run of the rotation: one complete run from the turns after the newest (the next when it is
+// incomplete), or null when the bucket holds no older turn. The turns are counted from the oldest, so a new run does
+// not move the ones already there, and the week's turn walks on instead of landing on the same run again.
 export async function rotatedDump(
   bucket: R2Like,
   options: { prefix?: string; now?: Date } = {},
 ): Promise<LatestDump | null> {
   const prefix = options.prefix ?? DEFAULT_PREFIX;
-  const ids = rotationIds(
+  const older = rotationIds(
     (await runIdsOf(bucket, prefix)) ?? (await runsOf(bucket, prefix)).map((r) => r.id),
-  );
+  )
+    .slice(1)
+    .reverse();
   const week = Math.floor((options.now ?? new Date()).getTime() / (7 * DAY_MS));
-  for (let i = 0; i < ids.length; i++) {
-    const run = await completeRun(bucket, prefix, ids[(week + i) % ids.length]);
+  for (let i = 0; i < older.length; i++) {
+    const run = await completeRun(bucket, prefix, older[(week + i) % older.length]);
     if (run) return run;
   }
   return null;

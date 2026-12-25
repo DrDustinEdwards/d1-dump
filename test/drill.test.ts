@@ -1,13 +1,14 @@
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { cloudflareScratch } from "../src/cloudflare.js";
 import { directoryBucket, drillFilesFromBucket, drillFromBucket, pathInside } from "../src/node.js";
 import {
   D1_MAX_STATEMENT_BYTES,
   dumpDatabase,
   guardStatements,
+  rotatedDump,
   rotationIds,
   runRestoreDrill,
   scratchName,
@@ -474,21 +475,40 @@ test("--bucket downloads the newest complete run, and only it, then drills it", 
       maxAgeHours,
       fetchImpl: fakeR2(bucket, []),
     });
+  // Every week drills the newest run and one older turn, and a run added each week does not hold the turn in place.
   const first = new Date("2026-11-25T12:00:00.000Z");
-  const picked = new Set<string>();
-  for (let w = 0; w < turns.length; w++) {
+  let last = "";
+  vi.useFakeTimers({ toFake: ["Date"] });
+  for (let w = 0; w < 4; w++) {
     const at = new Date(first.getTime() + w * week);
-    const { lines } = await drill(at, null);
-    expect(lines[0]).toContain(turns[Math.floor(at.getTime() / week) % turns.length]);
-    picked.add(lines[0]);
+    vi.setSystemTime(at);
+    const added = await dumpDatabase(src, bucket, { now: new Date(at.getTime() - 3_600_000) });
+    const { code, lines } = await drill(at, 48);
+    expect(code).toBe(0);
+    expect(lines[0]).toContain(added.prefix);
+    const older = lines.filter((line) => line.endsWith("[rotation]"));
+    expect(older).toHaveLength(1);
+    expect(older[0]).not.toContain(added.prefix);
+    expect(older[0]).not.toBe(last);
+    last = older[0];
   }
-  expect(picked.size).toBe(turns.length);
-  const offNewest = [...Array(turns.length).keys()]
-    .slice(1)
-    .find((w) => Math.floor((first.getTime() + w * week) / week) % turns.length !== 0);
-  const stale = await drill(new Date(first.getTime() + (offNewest ?? 0) * week), 48);
+  vi.useRealTimers();
+  // With the runs as they stand, the weeks walk every older turn once before any comes round again.
+  const olderTurns = rotationIds(
+    (await bucket.list({ prefix: "backups/json/", delimiter: "/" })).delimitedPrefixes!.map(
+      (p) => p.split("/")[2],
+    ),
+  ).slice(1);
+  const walked = new Set<string>();
+  for (let w = 0; w < olderTurns.length; w++) {
+    const run = await rotatedDump(bucket, { now: new Date(first.getTime() + (10 + w) * week) });
+    walked.add(run!.run_id);
+  }
+  expect([...walked].sort()).toEqual([...olderTurns].sort());
+  const stale = await drill(new Date(first.getTime() + 10 * week), 48);
   expect(stale.code).toBe(1);
-  expect(stale.lines.join("\n")).toMatch(/FAIL newest: last complete dump was/);
+  expect(stale.lines[0]).toMatch(/^restore drill FAILED/);
+  expect(stale.lines.join("\n")).toMatch(/FAIL dump: exported .* over 48h/);
 });
 
 test("only the node*.ts files import node:, so the package entry bundles into a Worker", () => {
