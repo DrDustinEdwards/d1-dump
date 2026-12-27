@@ -17,4 +17,4 @@ jobs:
     permissions:
       pull-requests: write
     steps:
-      - uses: DrDustinEdwards/devkit/.github/actions/footer@b064e901b338aaf71ac16dcda380b73e47a12120 # v1.0.5
+      - uses: DrDustinEdwards/devkit/.github/actions/footer@d4e5cd35a5978e7a86d5d26d77a8c4111a4b08d1 # v1.1.0
