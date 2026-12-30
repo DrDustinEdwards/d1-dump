@@ -566,3 +566,110 @@ test.each(TARGETS)(
     }
   },
 );
+
+// posts is AUTOINCREMENT: its third id was given out and deleted, so the next id is 4 in the source.
+async function useUpPostId(db: D1Like): Promise<void> {
+  await exec(db, [
+    "INSERT INTO posts (slug, body) VALUES ('gone', 'deleted before the dump')",
+    "DELETE FROM posts WHERE slug = 'gone'",
+    "CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, detail TEXT)",
+    "INSERT INTO audit (detail) VALUES ('a'), ('b')",
+    "DELETE FROM audit",
+  ]);
+}
+
+const nextIds = async (db: D1Like) => {
+  await exec(db, [
+    "INSERT INTO posts (slug, body) VALUES ('after', 'written after the restore')",
+    "INSERT INTO audit (detail) VALUES ('after')",
+  ]);
+  return rows(
+    db,
+    "SELECT (SELECT id FROM posts WHERE slug = 'after') AS post, (SELECT id FROM audit) AS audit",
+  );
+};
+
+test.each(TARGETS)(
+  "an AUTOINCREMENT counter is restored by %s, so a deleted id is not given out again",
+  async (_name, target) => {
+    await useUpPostId(src);
+    const dumped = await dumpDatabase(src, bucket, { now: NOW });
+    const scratch = await target();
+    try {
+      await restoreDump(scratch.db, bucket, dumped.prefix);
+      // audit restored empty, and its counter is still past the two ids it gave out.
+      expect(await nextIds(scratch.db)).toEqual([{ post: 4, audit: 3 }]);
+    } finally {
+      await scratch.delete();
+    }
+  },
+);
+
+test("a dump written before the counters were dumped still restores, with each counter at its largest id", async () => {
+  await useUpPostId(src);
+  const dumped = await dumpDatabase(src, bucket, { now: NOW });
+  const schemaKey = `${dumped.prefix}_schema.json`;
+  await rewriteTable(bucket, dumped, schemaKey, (file) => {
+    delete (file as { sequences?: unknown }).sequences;
+  });
+  expect(Object.keys(JSON.parse(await readText(bucket, schemaKey)))).toEqual([
+    "exported_at",
+    "schema",
+  ]);
+  const restored = await restoreDump(dst, bucket, dumped.prefix);
+  expect(restored.tables.find((t) => t.name === "posts")?.rows).toBe(2);
+  expect(await rows(dst, "SELECT id, slug FROM posts ORDER BY id")).toEqual(
+    await rows(src, "SELECT id, slug FROM posts ORDER BY id"),
+  );
+  expect(await nextIds(dst)).toEqual([{ post: 3, audit: 1 }]);
+});
+
+// 40 rows of 20,000 digits are about 800,000 bytes of JSON and a few thousand gzipped.
+async function seedLargeTable(db: D1Like): Promise<void> {
+  await exec(db, ["CREATE TABLE audit (id INTEGER PRIMARY KEY, detail TEXT)"]);
+  for (let i = 0; i < 40; i++)
+    await db
+      .prepare("INSERT INTO audit (detail) VALUES (?1)")
+      .bind("0123456789".repeat(2000))
+      .run();
+}
+
+test.each([
+  ["streamed", undefined],
+  ["read whole", { audit: false as const }],
+])(
+  "a compressed dump refuses a %s table over what a restore reads, and writes no marker",
+  { timeout: 60_000 },
+  async (_how, paged) => {
+    await seedLargeTable(src);
+    const options = { now: NOW, compress: true, paged };
+    await expect(dumpDatabase(src, bucket, { ...options, maxTableBytes: 500_000 })).rejects.toThrow(
+      /audit\.json\.gz is over 500000 bytes of JSON, more than a restore reads/,
+    );
+    expect((await bucket.list({})).objects.map((o) => o.key)).not.toContainEqual(
+      expect.stringMatching(/audit|_complete/),
+    );
+    // A plain run has no such cap: it is read without decompressing.
+    const plain = await dumpDatabase(src, bucket, { now: NOW, paged, maxTableBytes: 500_000 });
+    expect(plain.complete).toBe(true);
+  },
+);
+
+test(
+  "a restore stops at its cap on a compressed table, and a larger maxTableBytes reads it",
+  { timeout: 60_000 },
+  async () => {
+    await seedLargeTable(src);
+    const dumped = await dumpDatabase(src, bucket, { now: NOW, compress: true });
+    const scratch = await sqliteScratch()("restore-drill-cap");
+    try {
+      await expect(
+        restoreDump(scratch.db, bucket, dumped.prefix, { maxTableBytes: 500_000 }),
+      ).rejects.toThrow(/audit\.json\.gz expands past 500000 bytes; .*maxTableBytes/);
+    } finally {
+      await scratch.delete();
+    }
+    const restored = await restoreDump(dst, bucket, dumped.prefix, { maxTableBytes: 900_000 });
+    expect(restored.tables.find((t) => t.name === "audit")?.rows).toBe(40);
+  },
+);

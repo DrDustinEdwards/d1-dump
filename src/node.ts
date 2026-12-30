@@ -86,6 +86,8 @@ export interface BucketDrillOptions {
   // sqlite unless d1 is asked for: the R2 credentials this needs do not ask for a D1 drill.
   backend?: string;
   maxAgeHours?: number | null;
+  // RestoreOptions.maxTableBytes, for a run whose compressed tables are over the default.
+  maxTableBytes?: number;
   newest?: boolean;
   now?: Date;
   fetchImpl?: typeof fetch;
@@ -123,6 +125,7 @@ export async function drillFromBucket(
         prefix: downloaded?.prefix,
         maxAgeHours,
         now: options.now,
+        restore: { maxTableBytes: options.maxTableBytes },
       });
       const [first, ...checks] = drillLines(result, backend);
       return {

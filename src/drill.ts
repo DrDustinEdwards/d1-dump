@@ -238,7 +238,8 @@ export async function runRestoreDrill(bucket: R2Like, options: DrillOptions): Pr
           check("restore", false, (err as Error).message);
         }
         if (restored) await verifyChecksums(bucket, prefix, marker, check);
-        if (restored) await verify(guarded.db, bucket, marker, check);
+        if (restored)
+          await verify(guarded.db, bucket, marker, check, options.restore?.maxTableBytes);
         check(
           "statements",
           stats.statements > 0 && stats.maxStatementBytes <= D1_MAX_STATEMENT_BYTES,
@@ -296,6 +297,7 @@ async function verify(
   bucket: R2Like,
   marker: CompleteMarker,
   check: (n: string, ok: boolean, detail: string) => void,
+  maxTableBytes: number | undefined,
 ): Promise<void> {
   let total = 0;
   const wrong: string[] = [];
@@ -359,6 +361,7 @@ async function verify(
       file.key,
       missing,
       marker.checksums,
+      maxTableBytes,
     );
     for (const col of cols) {
       const word = wordIn(rows, col.name);
