@@ -22,11 +22,11 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: DrDustinEdwards/devkit/.github/workflows/release.yml@bce8d6447dd5b47a397393b98d23498a4c9e037c # v1.1.1
+    uses: DrDustinEdwards/devkit/.github/workflows/release.yml@35b18b7800c99147a75f1fe35deb9c3339426415 # v1.1.2
 
   bump:
     needs: release
     if: needs.release.outputs.created == 'true'
-    uses: DrDustinEdwards/devkit/.github/workflows/bump-consumers.yml@bce8d6447dd5b47a397393b98d23498a4c9e037c # v1.1.1
+    uses: DrDustinEdwards/devkit/.github/workflows/bump-consumers.yml@35b18b7800c99147a75f1fe35deb9c3339426415 # v1.1.2
     secrets:
       token: ${{ secrets.RENOVATE_TRIGGER_TOKEN }}
