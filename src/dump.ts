@@ -1,4 +1,4 @@
-import { GZIP_TYPE, gzipText } from "./gzip.js";
+import { GZIP_TYPE, MAX_TABLE_BYTES, gzipText } from "./gzip.js";
 import { JSON_TYPE, putChecked, putJsonStreamed, putSmall, retried } from "./r2.js";
 import { dumpableTables, quoteIdent, readPlan, type FtsTable, type SchemaEntry } from "./schema.js";
 import type { D1Like, R2Like } from "./types.js";
@@ -72,6 +72,9 @@ export interface DumpOptions {
   // Restore and the drill read both, so a bucket may hold runs of either kind. _schema.json, the
   // sidecars and the marker stay plain. Off unless set.
   compress?: boolean;
+  // With compress, a table whose JSON is over this many bytes fails the run: a restore stops decompressing a table file
+  // there. Defaults to MAX_TABLE_BYTES (64 MiB); a larger run restores only with RestoreOptions.maxTableBytes as large.
+  maxTableBytes?: number;
 }
 
 export interface DumpedTable {
@@ -111,6 +114,8 @@ export interface CompleteMarker {
 export interface SchemaSidecar {
   exported_at: string;
   schema: SchemaEntry[];
+  // The AUTOINCREMENT counters (Plan.sequences). Absent in a run written before they were dumped.
+  sequences?: Array<{ name: string; seq: number }>;
 }
 
 export function runIdFor(now: Date): string {
@@ -265,6 +270,7 @@ export async function dumpDatabase(
   const paged = options.paged ?? {};
   const exclude = options.exclude ?? [];
   const compress = options.compress ?? false;
+  const maxBytes = compress ? (options.maxTableBytes ?? MAX_TABLE_BYTES) : undefined;
 
   const internalFts = plan.fts.filter((f) => f.mode === "internal").map((f) => f.name);
   const dumpable = dumpableTables(plan);
@@ -341,6 +347,7 @@ export async function dumpDatabase(
         head,
         upper ? pages(db, table, k, upper, fixed) : (async function* () {})(),
         compress,
+        maxBytes,
       );
       rows = written.rows;
       checksums[key] = written.checksum;
@@ -355,7 +362,7 @@ export async function dumpDatabase(
     } else {
       const body = JSON.stringify({ exported_at: exportedAt, table, rows: results });
       checksums[key] = compress
-        ? await putChecked(bucket, key, await gzipText(body), GZIP_TYPE)
+        ? await putChecked(bucket, key, await gzipText(body, key, maxBytes), GZIP_TYPE)
         : await putChecked(bucket, key, body, JSON_TYPE);
       rows = results.length;
     }
@@ -365,13 +372,13 @@ export async function dumpDatabase(
     if (snapshot[i]) snapshot[i] = { results: [] };
   }
 
+  const sidecar: SchemaSidecar = {
+    exported_at: exportedAt,
+    schema: plan.schema,
+    sequences: plan.sequences,
+  };
   const schemaKey = `${runPrefix}${SCHEMA_SIDECAR}`;
-  checksums[schemaKey] = await putChecked(
-    bucket,
-    schemaKey,
-    JSON.stringify({ exported_at: exportedAt, schema: plan.schema } satisfies SchemaSidecar),
-    JSON_TYPE,
-  );
+  checksums[schemaKey] = await putChecked(bucket, schemaKey, JSON.stringify(sidecar), JSON_TYPE);
   keys.push(schemaKey);
   for (const [file, value] of Object.entries(sidecarsOf(options))) {
     const key = `${runPrefix}${file}`;

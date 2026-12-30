@@ -10,8 +10,9 @@ import {
   sqliteScratch,
 } from "./node.js";
 
-const USAGE = `usage: d1-dump drill --dir <downloaded dump root> [--backend sqlite|d1] [--prefix <backups/json/run id/>] [--max-age-hours <n|off>]
-       d1-dump drill --bucket <bucket name> [--prefix <backups/json/>] [--backend sqlite|d1] [--max-age-hours <n|off>] [--newest]
+const USAGE = `usage: d1-dump drill --dir <downloaded dump root> [--backend sqlite|d1] [--prefix <backups/json/run id/>] [--max-age-hours <n|off>] [--max-table-bytes <n>]
+       d1-dump drill --bucket <bucket name> [--prefix <backups/json/>] [--backend sqlite|d1] [--max-age-hours <n|off>] [--max-table-bytes <n>] [--newest]
+  --max-table-bytes reads a compressed table file up to n decoded bytes instead of 64 MiB, for a run dumped with a larger maxTableBytes
   --bucket downloads the newest run and one older run of the rotation (the older weekly and monthly runs in turn; --newest drills the newest only) through the R2 REST API with CLOUDFLARE_ACCOUNT_ID and
           CLOUDFLARE_API_TOKEN (R2 read), then drills it; exits 0 passed, 1 a check failed, 3 could not run
   sqlite  restores into a local SQLite file and needs no credential (the default when no Cloudflare credentials are set)
@@ -29,6 +30,12 @@ function arg(args: string[], name: string): string | undefined {
 function maxAge(args: string[]): number | null | undefined {
   const age = arg(args, "--max-age-hours");
   return age === undefined ? undefined : age === "off" ? null : Number(age);
+}
+
+// A missing or unusable figure leaves the default cap in place.
+function maxTableBytes(args: string[]): number | undefined {
+  const n = Number(arg(args, "--max-table-bytes"));
+  return n > 0 ? n : undefined;
 }
 
 async function main(args: string[]): Promise<number> {
@@ -60,6 +67,7 @@ async function main(args: string[]): Promise<number> {
       prefix: arg(args, "--prefix"),
       backend: arg(args, "--backend"),
       maxAgeHours: maxAge(args),
+      maxTableBytes: maxTableBytes(args),
       newest: args.includes("--newest"),
     });
     for (const line of lines) console.log(line);
@@ -81,6 +89,7 @@ async function main(args: string[]): Promise<number> {
         : sqliteScratch(),
     prefix: arg(args, "--prefix"),
     maxAgeHours: maxAge(args),
+    restore: { maxTableBytes: maxTableBytes(args) },
   });
   for (const line of drillLines(result, backend)) console.log(line);
   return result.ok ? 0 : 1;

@@ -1,5 +1,5 @@
 import { CHUNK_BYTES, checksumOf, chunkDigest, combineDigests } from "./checksum.js";
-import { GZIP_TYPE } from "./gzip.js";
+import { GZIP_TYPE, checkTableBytes } from "./gzip.js";
 import type { R2Like, R2UploadedPartLike } from "./types.js";
 
 // R2 requires every part except the last to be the same size, and at least 5 MiB. The checksum's chunks are these parts.
@@ -72,13 +72,14 @@ export async function putChecked(
 // (most tables, so a small table costs one R2 call, not three), a multipart upload otherwise.
 // The bytes equal JSON.stringify of the whole object, holding at most one part and one
 // page in memory. With `gzip` the same bytes are compressed as they stream, and the object
-// holds the gzip of them.
+// holds the gzip of them. Past `maxBytes` of JSON the write stops and throws, and nothing is left in the bucket.
 export async function putJsonStreamed(
   bucket: R2Like,
   key: string,
   head: string,
   pages: AsyncIterable<unknown[]>,
   gzip = false,
+  maxBytes?: number,
 ): Promise<{ rows: number; checksum: string }> {
   const type = gzip ? GZIP_TYPE : JSON_TYPE;
   let upload: Awaited<ReturnType<R2Like["createMultipartUpload"]>> | undefined;
@@ -125,8 +126,11 @@ export async function putJsonStreamed(
       })()
     : null;
   pump?.catch(() => {});
+  let size = 0;
   const write = async (text: string) => {
     const bytes = encoder.encode(text);
+    size += bytes.length;
+    checkTableBytes(key, size, maxBytes);
     if (gzWriter) await gzWriter.write(bytes);
     else await append(bytes);
   };

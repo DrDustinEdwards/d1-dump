@@ -46,7 +46,7 @@ export {
   type RunRef,
   type SelectOptions,
 } from "./retention.js";
-export { readDumpJson } from "./gzip.js";
+export { MAX_TABLE_BYTES, readDumpJson } from "./gzip.js";
 export { listAllKeys } from "./r2.js";
 export { readPlan, type FtsMode, type FtsTable, type Plan, type SchemaEntry } from "./schema.js";
 export type {

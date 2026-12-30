@@ -5,7 +5,7 @@ import {
   type SchemaSidecar,
 } from "./dump.js";
 import { readDumpJson } from "./gzip.js";
-import { countRows, quoteIdent, type SchemaEntry } from "./schema.js";
+import { countRows, quoteIdent, type SchemaEntry, type SequenceRow } from "./schema.js";
 import type { D1Like, D1Statement, R2Like } from "./types.js";
 
 // D1 binds at most 100 parameters to one statement.
@@ -24,6 +24,9 @@ export interface RestoreOptions {
   // unchecked. Off: a marker without `checksums` is refused, so dropping the field from a current
   // marker cannot switch the checks off.
   allowUnchecked?: boolean;
+  // Decoded bytes read from one compressed table file before the restore refuses it. Defaults to
+  // MAX_TABLE_BYTES (64 MiB), what a Worker can hold; raise it from Node for a larger table.
+  maxTableBytes?: number;
 }
 
 export interface RestoreResult {
@@ -46,7 +49,7 @@ export const missing = (k: string) => `d1-dump: ${k} is missing from the dump`;
 export async function readRun(
   bucket: R2Like,
   prefix: string,
-): Promise<{ marker: CompleteMarker; schema: SchemaEntry[] }> {
+): Promise<{ marker: CompleteMarker; schema: SchemaEntry[]; sequences: SequenceRow[] }> {
   const marker = await readDumpJson<CompleteMarker>(
     bucket,
     `${prefix}${COMPLETE_MARKER}`,
@@ -56,13 +59,13 @@ export async function readRun(
       `d1-dump: ${prefix} has no readable ${COMPLETE_MARKER}, so it is not a complete dump (${err.message})`,
     );
   });
-  const { schema } = await readDumpJson<SchemaSidecar>(
+  const { schema, sequences = [] } = await readDumpJson<SchemaSidecar>(
     bucket,
     `${prefix}${SCHEMA_SIDECAR}`,
     missing,
     marker.checksums,
   );
-  return { marker, schema };
+  return { marker, schema, sequences };
 }
 
 // The columns the dump holds for a restored table, from the CREATE statement in _schema.json
@@ -145,7 +148,7 @@ async function checkLinks(db: D1Like, schema: SchemaEntry[]): Promise<void> {
 
 // Rebuilds one complete dump into `db`, which must be empty: it throws before writing when `db`
 // already has a table, and a restore that fails leaves tables behind, so discard that database. Tables and FTS5 tables
-// first, then the rows (parents before children), then each external FTS5 index is
+// first, then the rows (parents before children), then the AUTOINCREMENT counters, then each external FTS5 index is
 // rebuilt, then indexes, triggers and views, so no trigger fires on restored rows.
 // Every table's count is checked against the marker, and so is every object's checksum when the marker has
 // them; a mismatch throws, and so does a foreign key whose parent row is missing once every row is in.
@@ -156,7 +159,7 @@ export async function restoreDump(
   options: RestoreOptions = {},
 ): Promise<RestoreResult> {
   const prefix = runPrefix.endsWith("/") ? runPrefix : `${runPrefix}/`;
-  const { marker, schema } = await readRun(bucket, prefix);
+  const { marker, schema, sequences } = await readRun(bucket, prefix);
   if (!marker.checksums && !options.allowUnchecked)
     throw new Error(
       `d1-dump: ${prefix}${COMPLETE_MARKER} has no checksums, so its objects cannot be verified; pass allowUnchecked for a run written before 0.16.0`,
@@ -181,6 +184,7 @@ export async function restoreDump(
       table.key,
       missing,
       marker.checksums,
+      options.maxTableBytes,
     );
     if (rows.length !== table.rows)
       throw new Error(
@@ -225,6 +229,22 @@ export async function restoreDump(
       throw new Error(`d1-dump: ${table.name} restored ${n} rows, the dump holds ${table.rows}`);
     restored.push({ name: table.name, rows: table.rows });
   }
+
+  // The AUTOINCREMENT counters, so an id deleted before the dump is not given out again. Inserting the rows
+  // set each counter to the largest id restored; the dump's figure only ever raises it. A run written before
+  // the counters were dumped holds none, and its counters stay where the rows left them.
+  const created = new Set(schema.filter((s) => s.type === "table").map((s) => s.name));
+  for (const { name, seq } of sequences.filter((s) => created.has(s.name)))
+    await db.batch([
+      db
+        .prepare(
+          "INSERT INTO sqlite_sequence (name, seq) SELECT ?1, 0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?1)",
+        )
+        .bind(name),
+      db
+        .prepare("UPDATE sqlite_sequence SET seq = ?2 WHERE name = ?1 AND seq < ?2")
+        .bind(name, seq),
+    ]);
 
   const rebuilt: string[] = [];
   const empty: string[] = [];

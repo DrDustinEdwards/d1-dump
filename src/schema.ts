@@ -32,6 +32,9 @@ export interface Plan {
   shadow: string[];
   // Everything the restore creates, shadow tables and SQLite's own left out.
   schema: SchemaEntry[];
+  // The AUTOINCREMENT counters, the rows of sqlite_sequence (SQLite creates it with the first AUTOINCREMENT table).
+  // Read before the tables are, which is enough: the restore only ever raises a counter, to this or to the largest id restored.
+  sequences: SequenceRow[];
 }
 
 const FTS5_SHADOW_SUFFIXES = ["_data", "_idx", "_content", "_docsize", "_config"];
@@ -97,6 +100,12 @@ function parentsFirst(tables: SchemaEntry[]): string[] {
   return order;
 }
 
+// One row of sqlite_sequence: the largest id an AUTOINCREMENT table has ever given out.
+export interface SequenceRow {
+  name: string;
+  seq: number;
+}
+
 export async function readPlan(db: D1Like): Promise<Plan> {
   const { results } = await db
     .prepare(
@@ -128,5 +137,8 @@ export async function readPlan(db: D1Like): Promise<Plan> {
     fts,
     shadow: entries.filter((e) => e.type === "table" && shadow.has(e.name)).map((e) => e.name),
     schema,
+    sequences: results.some((e) => e.name === "sqlite_sequence")
+      ? (await db.prepare("SELECT name, seq FROM sqlite_sequence").all<SequenceRow>()).results
+      : [],
   };
 }
