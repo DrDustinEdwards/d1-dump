@@ -143,7 +143,6 @@ test("a counted table must match its live count, and all counted tables empty is
 test("files are copied once, re-copied when changed, and a deleted one is kept for its window, then removed", async () => {
   const backup = bucket as unknown as R2FilesLike;
   const source = bytesSource(media);
-  const day = (n: number) => new Date(NOW.getTime() + n * 86_400_000);
   const photo = new Uint8Array(3 * 1024 * 1024).map((_, i) => i % 251);
   await media.put("a.txt", "first", {
     httpMetadata: { contentType: "text/plain" },
@@ -209,6 +208,77 @@ test("files are copied once, re-copied when changed, and a deleted one is kept f
     last_ok: day(33).toISOString(),
     age_hours: 24,
   });
+});
+
+const day = (n: number) => new Date(NOW.getTime() + n * 86_400_000);
+
+test("a gone file named constructor or __proto__ is kept for its window like any other, then removed", async () => {
+  const backup = bucket as unknown as R2FilesLike;
+  const source = bytesSource(media);
+  for (const key of ["constructor", "__proto__", "stays.txt"]) await media.put(key, key);
+  await backupFiles(source, backup, { name: "media", now: day(0) });
+  await media.delete(["constructor", "__proto__"]);
+  const held = () =>
+    Promise.all(["constructor", "__proto__"].map((k) => backup.get(`files/media/${k}`))).then(
+      (copies) => copies.map((c) => c !== null),
+    );
+  // Seen gone on day 1, so the 30 days run to day 31, across passes.
+  for (const n of [1, 2, 30]) {
+    const pass = await backupFiles(source, backup, { name: "media", now: day(n) });
+    expect([n, pass.counts.kept_deleted, pass.counts.removed]).toEqual([n, 2, 0]);
+  }
+  expect(await held()).toEqual([true, true]);
+  expect((await backupFiles(source, backup, { name: "media", now: day(31) })).counts.removed).toBe(
+    2,
+  );
+  expect(await held()).toEqual([false, false]);
+});
+
+test("a keepDeletedDays that is not a number of days is refused, and nothing is removed", async () => {
+  const backup = bucket as unknown as R2FilesLike;
+  const source = bytesSource(media);
+  await media.put("a.txt", "a");
+  await media.put("b.txt", "b");
+  await backupFiles(source, backup, { name: "media", now: day(0) });
+  await media.delete("a.txt");
+  for (const keepDeletedDays of [Number.NaN, -1, "30" as unknown as number])
+    await expect(
+      backupFiles(source, backup, { name: "media", now: day(1), keepDeletedDays }),
+    ).rejects.toThrow(/keepDeletedDays is a number of days, 0 or more/);
+  expect(await backup.get("files/media/a.txt")).not.toBeNull();
+  // 0 is a figure: a gone copy is removed by the pass that sees it gone.
+  const pass = await backupFiles(source, backup, {
+    name: "media",
+    now: day(1),
+    keepDeletedDays: 0,
+  });
+  expect(pass.counts.removed).toBe(1);
+});
+
+test("a source that lists nothing while the backup holds copies starts no delete clock and marks no pass complete", async () => {
+  const backup = bucket as unknown as R2FilesLike;
+  const source = bytesSource(media);
+  await media.put("a.txt", "a");
+  await backupFiles(source, backup, { name: "media", now: day(0) });
+  await media.delete("a.txt");
+  const progress = async () => (await backup.get("files/media/_progress.json"))?.text();
+  const before = await progress();
+  await expect(backupFiles(source, backup, { name: "media", now: day(1) })).rejects.toThrow(
+    /the source of media lists no objects, but the backup holds copies/,
+  );
+  expect(await progress()).toBe(before);
+  expect((await filesHealth(backup, { name: "media", now: day(1) })).last_ok).toBe(
+    day(0).toISOString(),
+  );
+  // Told the source really is empty, the pass runs and the copy's window starts.
+  const pass = await backupFiles(source, backup, {
+    name: "media",
+    now: day(1),
+    allowEmptySource: true,
+  });
+  expect([pass.complete, pass.counts.kept_deleted]).toEqual([true, 1]);
+  // A source and a backup that are both empty are an ordinary first pass.
+  expect((await backupFiles(source, backup, { name: "other", now: day(1) })).complete).toBe(true);
 });
 
 // Miniflare's proxy drops a stream's length, which put needs, so a get here hands over the bytes.
@@ -368,6 +438,10 @@ test("columnNames reads a CREATE the way SQLite does: comments, strings and quot
     "note",
     "token",
   ]);
+  // A string where the name belongs is the column's name; D1 creates the column.
+  expect(
+    columnNames("CREATE TABLE t ('password' TEXT, note TEXT DEFAULT 'token', 'api_key')"),
+  ).toEqual(["password", "note", "api_key"]);
   // Quoted names, with a comma inside one.
   expect(columnNames('CREATE TABLE "a,b" ("x,y" TEXT, `q` TEXT, [s t] TEXT)')).toEqual([
     "x,y",
@@ -397,6 +471,18 @@ test("a run with a credential column is refused by default, and credentials: fal
   expect((await bucket.list({ prefix: "backups/" })).objects).toEqual([]);
   const off = await runCheckedBackup(src, bucket, { now: NOW, credentials: false });
   expect(off.dump.complete).toBe(true);
+
+  // A column named in single quotes is read as SQLite reads it.
+  await exec(src, [
+    "DROP TABLE codes",
+    "CREATE TABLE logins (id INTEGER PRIMARY KEY, 'password' TEXT)",
+  ]);
+  const quoted = (await runCheckedBackup(src, bucket, { now: NOW }).catch(
+    (e: unknown) => e,
+  )) as BackupIncomplete;
+  expect(quoted.problems).toEqual([
+    expect.stringMatching(/^logins has credential-looking column\(s\) password/),
+  ]);
 });
 
 test("excludeIfPresent excludes a table only while it exists, and credentials refuses a credential column unless allowed", async () => {

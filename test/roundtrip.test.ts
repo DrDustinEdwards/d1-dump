@@ -673,3 +673,24 @@ test(
     expect(restored.tables.find((t) => t.name === "audit")?.rows).toBe(40);
   },
 );
+
+test("a table the schema creates but the marker neither holds nor names as excluded is refused before anything is written", async () => {
+  const dumped = await dumpDatabase(src, bucket, { now: NOW, exclude: ["settings"] });
+  const markerKey = `${dumped.prefix}${COMPLETE_MARKER}`;
+  const marker = JSON.parse(await readText(bucket, markerKey));
+  const without = {
+    ...marker,
+    tables: marker.tables.filter((t: { name: string }) => t.name !== "comments"),
+  };
+  await bucket.put(markerKey, JSON.stringify(without));
+  await expect(restoreDump(dst, bucket, dumped.prefix)).rejects.toThrow(
+    /holds no rows for comments and does not name it as excluded/,
+  );
+  // Refused before the first write, so the same target takes the restore below.
+
+  // The marker as written: settings is named as excluded, so it restores empty.
+  await bucket.put(markerKey, JSON.stringify(marker));
+  await restoreDump(dst, bucket, dumped.prefix);
+  expect(await rows(dst, "SELECT COUNT(*) AS n FROM settings")).toEqual([{ n: 0 }]);
+  expect(await rows(dst, "SELECT COUNT(*) AS n FROM comments")).toEqual([{ n: 3 }]);
+});
