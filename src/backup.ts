@@ -101,8 +101,10 @@ export function columnNames(sql: string): string[] {
       // A doubled quote is one quote inside the text.
       while (j < sql.length && (sql[j] !== close || (close !== "]" && sql[j + 1] === close)))
         j += sql[j] === close ? 2 : 1;
-      // A string is dropped; a name is kept whole, quotes and all.
-      if (ch !== "'" && depth > 0) current += sql.slice(i, j + 1);
+      // A string is dropped; a name is kept whole, quotes and all. A string where a column's name belongs is its
+      // name, as SQLite reads it.
+      if (depth > 0 && (ch !== "'" || (depth === 1 && !current.trim())))
+        current += sql.slice(i, j + 1);
       i = j;
       continue;
     }
@@ -125,8 +127,8 @@ export function columnNames(sql: string): string[] {
     const text = part.trim();
     // A constraint, or an FTS5 option such as tokenize='porter', is not a column.
     if (!text || /^(constraint|primary|unique|foreign|check)\b|^\w+\s*=/i.test(text)) continue;
-    const match = /^(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|(\S+))/.exec(text);
-    const name = match?.[1] ?? match?.[2] ?? match?.[3] ?? match?.[4];
+    const match = /^(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|'([^']+)'|(\S+))/.exec(text);
+    const name = match?.[1] ?? match?.[2] ?? match?.[3] ?? match?.[4] ?? match?.[5];
     if (name) names.push(name);
   }
   return names;

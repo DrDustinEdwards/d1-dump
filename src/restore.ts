@@ -175,6 +175,16 @@ export async function restoreDump(
   if (held[0]?.n)
     throw new Error("d1-dump: the target database is not empty; restore into a new database");
   for (const e of schema.filter((s) => s.type === "table")) await createEntry(db, e);
+  // A table the schema creates must be one the marker holds rows for, an FTS5 table, or one it names as excluded:
+  // any other would restore empty and pass every count. A marker without `excluded` is older and is not held to this.
+  const named = new Set([...marker.tables, ...marker.fts].map((t) => t.name));
+  const unheld = schema
+    .filter((s) => s.type === "table" && !named.has(s.name) && !marker.excluded?.includes(s.name))
+    .map((s) => s.name);
+  if (marker.excluded && unheld.length > 0)
+    throw new Error(
+      `d1-dump: ${prefix}${COMPLETE_MARKER} holds no rows for ${unheld.join(", ")} and does not name ${unheld.length > 1 ? "them" : "it"} as excluded, so the restore would leave ${unheld.length > 1 ? "them" : "it"} empty`,
+    );
   const internalFts = new Set(marker.fts.filter((f) => f.mode === "internal").map((f) => f.name));
 
   const restored: RestoreResult["tables"] = [];

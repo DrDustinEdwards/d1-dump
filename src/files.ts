@@ -21,6 +21,9 @@ export interface FilesOptions {
   prefix?: string;
   // An object gone from the source is kept this long after it is first seen gone, then removed.
   keepDeletedDays?: number;
+  // A source that lists nothing while the backup holds copies is refused, since a wrong binding or prefix looks the
+  // same and would start the clock on every copy. true says the source really was emptied.
+  allowEmptySource?: boolean;
   // Copies and removals one run may make, and how long it may take. A run that reaches
   // either stops, saves where it was, and the next run carries the pass on from there.
   maxObjects?: number;
@@ -148,7 +151,11 @@ export async function backupFiles(
 ): Promise<FilesResult> {
   const { name } = options;
   const base = filesBase(name);
-  const keepMs = (options.keepDeletedDays ?? DEFAULT_KEEP_DELETED_DAYS) * DAY_MS;
+  const keepDays = options.keepDeletedDays ?? DEFAULT_KEEP_DELETED_DAYS;
+  // A figure that is not a number compares false below, which would remove every gone copy at once.
+  if (typeof keepDays !== "number" || !(keepDays >= 0))
+    throw new Error(`d1-dump: keepDeletedDays is a number of days, 0 or more, not ${keepDays}`);
+  const keepMs = keepDays * DAY_MS;
   const maxObjects = options.maxObjects ?? DEFAULT_MAX_OBJECTS;
   const deadline = Date.now() + (options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS);
   const now = options.now ?? new Date();
@@ -167,6 +174,8 @@ export async function backupFiles(
           missing: saved?.missing ?? {},
           seen_missing: {},
         };
+  // Without a prototype, so a key named __proto__ is recorded like any other.
+  progress.seen_missing = Object.assign(Object.create(null), progress.seen_missing);
   const { counts } = progress;
   const reserved: string[] = [];
   let worked = 0;
@@ -185,6 +194,10 @@ export async function backupFiles(
     while (!b.done && own.has(b.value.key));
   };
   if (!b.done && own.has(b.value.key)) await nextCopy();
+  if (progress.after === null && s.done && !b.done && !options.allowEmptySource)
+    throw new Error(
+      `d1-dump: the source of ${name} lists no objects, but the backup holds copies of it, so none was marked gone; check the binding and the prefix, or pass allowEmptySource if the source really is empty`,
+    );
 
   const locking = async (work: () => Promise<unknown>): Promise<boolean> => {
     worked++;
@@ -209,7 +222,10 @@ export async function backupFiles(
 
     if (order > 0) {
       // A copy whose source object is gone.
-      const since = progress.missing[key] ?? now.toISOString();
+      // An own entry only: a key named constructor would otherwise read Object's, which is no date.
+      const since = Object.hasOwn(progress.missing, key)
+        ? progress.missing[key]
+        : now.toISOString();
       if (now.getTime() - Date.parse(since) < keepMs) {
         progress.seen_missing[key] = since;
         counts.kept_deleted++;
