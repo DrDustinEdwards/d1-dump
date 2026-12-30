@@ -674,7 +674,7 @@ test(
   },
 );
 
-test("a table the schema creates but the marker neither holds nor names as excluded is refused", async () => {
+test("a table the schema creates but the marker neither holds nor names as excluded is refused before anything is written", async () => {
   const dumped = await dumpDatabase(src, bucket, { now: NOW, exclude: ["settings"] });
   const markerKey = `${dumped.prefix}${COMPLETE_MARKER}`;
   const marker = JSON.parse(await readText(bucket, markerKey));
@@ -683,14 +683,10 @@ test("a table the schema creates but the marker neither holds nor names as exclu
     tables: marker.tables.filter((t: { name: string }) => t.name !== "comments"),
   };
   await bucket.put(markerKey, JSON.stringify(without));
-  const scratch = await sqliteScratch()("restore-drill-unheld");
-  try {
-    await expect(restoreDump(scratch.db, bucket, dumped.prefix)).rejects.toThrow(
-      /holds no rows for comments and does not name it as excluded/,
-    );
-  } finally {
-    await scratch.delete();
-  }
+  await expect(restoreDump(dst, bucket, dumped.prefix)).rejects.toThrow(
+    /holds no rows for comments and does not name it as excluded/,
+  );
+  // Refused before the first write, so the same target takes the restore below.
 
   // The marker as written: settings is named as excluded, so it restores empty.
   await bucket.put(markerKey, JSON.stringify(marker));
